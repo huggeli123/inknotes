@@ -64,6 +64,15 @@ export class Notes extends DurableObject {
       `CREATE TABLE IF NOT EXISTS texts (id TEXT PRIMARY KEY, note TEXT, page INTEGER, x REAL, y REAL,
         w REAL, size REAL, text TEXT, created INTEGER)`,
     ]) this.sql.exec(q);
+    // Added later: the text's look (JSON), and its height as the app measured it.
+    for (const col of ['style TEXT', 'h REAL']) {
+      try { this.sql.exec(`ALTER TABLE texts ADD COLUMN ${col}`); } catch {}
+    }
+  }
+
+  /** Texts as the app wants them: position, wording and look. */
+  #texts(where = '', ...args) {
+    return this.sql.exec(`SELECT * FROM texts ${where} ORDER BY created`, ...args).toArray().map(textOut);
   }
 
   #kv(k, v) {
@@ -165,6 +174,13 @@ export class Notes extends DurableObject {
       return Response.json({ ok: true });
     }
 
+    if (path === '/api/texts/heights' && m === 'PUT') {
+      for (const [id, h] of Object.entries(await req.json())) {
+        if (Number.isFinite(h)) this.sql.exec('UPDATE texts SET h = ? WHERE id = ?', h, id);
+      }
+      return Response.json({ ok: true });
+    }
+
     const page = path.match(/^\/api\/notes\/([\w-]+)\/pages\/(\d+)\/(image|ink)$/);
     if (page && m === 'GET') {
       const [, note, n, kind] = page;
@@ -199,7 +215,7 @@ export class Notes extends DurableObject {
   #everything() {
     return {
       type: 'all',
-      texts: this.sql.exec('SELECT id, note, page, x, y, w, size, text FROM texts ORDER BY created').toArray(),
+      texts: this.#texts(),
       created: this.sql.exec('SELECT id, title, folder FROM notes WHERE pending = 1').toArray(),
     };
   }
@@ -210,7 +226,7 @@ export class Notes extends DurableObject {
   }
 
   #textsChanged(note) {
-    this.#broadcast({ type: 'texts', note, texts: this.sql.exec('SELECT id, note, page, x, y, w, size, text FROM texts WHERE note = ? ORDER BY created', note).toArray() });
+    this.#broadcast({ type: 'texts', note, texts: this.#texts('WHERE note = ?', note) });
   }
 
   webSocketMessage(ws, msg) { if (msg === 'ping') ws.send('pong'); }
@@ -276,7 +292,7 @@ export class Notes extends DurableObject {
   #bottom(note, page) {
     let y = this.sql.exec('SELECT bottom FROM pages WHERE note = ? AND n = ?', note, page).toArray()[0]?.bottom ?? 0;
     for (const t of this.sql.exec('SELECT * FROM texts WHERE note = ? AND page = ?', note, page).toArray()) {
-      y = Math.max(y, t.y + textHeight(t));
+      y = Math.max(y, t.y + (t.h || textHeight(t)));
     }
     return y;
   }
@@ -313,35 +329,44 @@ export class Notes extends DurableObject {
         const row = this.sql.exec('SELECT png, updated FROM pages WHERE note = ? AND n = ?', note_id, n).toArray()[0];
         const texts = this.sql.exec('SELECT * FROM texts WHERE note = ? AND page = ? ORDER BY y', note_id, n).toArray();
         let caption = `Page ${n + 1}` + (row?.updated ? ` (image from ${when(row.updated)})` : ' (no image yet: empty, or not synced yet)');
-        if (texts.length) caption += '\nYour text on this page:\n' + texts.map(t => `- id ${t.id} at y=${Math.round(t.y)}: ${JSON.stringify(t.text)}`).join('\n');
+        if (texts.length) caption += '\nYour text on this page:\n' + texts.map(t => `- id ${t.id} at x=${Math.round(t.x)}, y=${Math.round(t.y)}${t.h ? `, ${Math.round(t.h)} tall` : ''}: ${JSON.stringify(t.text)}`).join('\n');
         content.push({ type: 'text', text: caption });
         if (row?.png) content.push({ type: 'image', data: base64(row.png), mimeType: 'image/png' });
       }
       return { content };
     },
 
-    async add_text({ note_id, text: body, page, y, x }) {
+    async add_text(args) {
+      const { note_id, text: body, page, y, x } = args;
       this.#note(note_id);
       if (typeof body !== 'string' || !body.trim()) throw new Error('text is empty');
+      const style = styleFrom(args);
+      const size = style.size ?? TEXT_SIZE;
+      const left = clampNum(x, 0, PAGE_W - 40) ?? TEXT_X;
+      const w = clampNum(args.width, 40, PAGE_W - left - 10) ?? PAGE_W - left - 40;
+      const h = textHeight({ text: body, w, size });
       let n = page ? page - 1 : this.#pageCount(note_id) - 1;
       if (n < 0) throw new Error('page starts at 1');
-      const size = TEXT_SIZE;
-      const left = x ?? TEXT_X;
-      const w = PAGE_W - left - 40;
-      const h = textHeight({ text: body, w, size });
       let top = y ?? Math.max(SPACING * 3 - size, this.#bottom(note_id, n) + SPACING);
       // No room left on the page: start the next one.
       if (y == null && top + h > PAGE_H - 40) { n += 1; top = SPACING * 3 - size; }
       const id = randomKey().slice(0, 10);
-      this.sql.exec('INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', id, note_id, n, left, top, w, size, body, Date.now());
+      this.sql.exec('INSERT INTO texts (id, note, page, x, y, w, size, text, created, style) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        id, note_id, n, left, top, w, size, body, Date.now(), JSON.stringify(style));
       this.#textsChanged(note_id);
-      return text(`Added text ${id} on page ${n + 1} at y=${Math.round(top)}. It shows in the app right away (if the app is open).`);
+      return text(`Added text ${id} on page ${n + 1} at x=${Math.round(left)}, y=${Math.round(top)}, about ${Math.round(h)} tall. It shows in the app right away (if the app is open).`);
     },
 
-    async edit_text({ text_id, text: body }) {
+    async edit_text(args) {
+      const { text_id, text: body, page, x, y } = args;
       const t = this.sql.exec('SELECT * FROM texts WHERE id = ?', text_id).toArray()[0];
       if (!t) throw new Error(`No text with id ${text_id}`);
-      this.sql.exec('UPDATE texts SET text = ? WHERE id = ?', body, text_id);
+      const style = { ...JSON.parse(t.style || '{}'), ...styleFrom(args) };
+      for (const k of Object.keys(style)) if (style[k] === null) delete style[k];
+      const left = clampNum(x, 0, PAGE_W - 40) ?? t.x;
+      const w = clampNum(args.width, 40, PAGE_W - left - 10) ?? Math.min(t.w, PAGE_W - left - 10);
+      this.sql.exec('UPDATE texts SET text = ?, page = ?, x = ?, y = ?, w = ?, size = ?, style = ?, h = NULL WHERE id = ?',
+        body ?? t.text, page ? page - 1 : t.page, left, y ?? t.y, w, style.size ?? t.size, JSON.stringify(style), text_id);
       this.#textsChanged(t.note);
       return text(`Changed text ${text_id}.`);
     },
@@ -393,14 +418,16 @@ const TOOLS = [
   },
   {
     name: 'add_text',
-    description: `Writes typed text into a note, e.g. a question or a hint. By default it goes below everything \
-already on the last page (or on a new page when full), leaving room under it for the user to write. Plain text; \
-new lines are kept. Pages are ${PAGE_W} units wide and ${PAGE_H} tall, with ruled lines every ${SPACING}.`,
+    description: `Writes typed text into a note: a question, a hint, a worked solution, a heading. By default it goes \
+below everything already on the last page (or on a new page when full), leaving room under it for the user to write.
+Formatting: LaTeX maths as $inline$ or $$display$$ (also \\( \\) and \\[ \\]); **bold** and *italic*; new lines are kept.
+Pages are ${PAGE_W} units wide and ${PAGE_H} tall, ruled every ${SPACING} units from y=${SPACING * 3}, margin line at x=${SPACING * 2.5}.`,
     inputSchema: {
       type: 'object',
       properties: {
         note_id: { type: 'string' },
-        text: { type: 'string' },
+        text: { type: 'string', description: 'The text. LaTeX in $…$ or $$…$$; **bold**, *italic*.' },
+        ...STYLE_PROPS,
         page: { type: 'integer', minimum: 1, description: 'Page to write on, from 1. Default: the last page.' },
         y: { type: 'number', description: 'Distance from the top of the page to the top of the text. Default: below what is there.' },
         x: { type: 'number', description: `Distance from the left edge. Default ${TEXT_X} (just right of the margin).` },
@@ -410,8 +437,19 @@ new lines are kept. Pages are ${PAGE_W} units wide and ${PAGE_H} tall, with rule
   },
   {
     name: 'edit_text',
-    description: 'Changes the wording of text you added earlier.',
-    inputSchema: { type: 'object', properties: { text_id: { type: 'string' }, text: { type: 'string' } }, required: ['text_id', 'text'] },
+    description: 'Changes text you added earlier: its wording, look, or place. Give only what changes; null resets a style option to its default.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text_id: { type: 'string' },
+        text: { type: 'string' },
+        ...STYLE_PROPS,
+        page: { type: 'integer', minimum: 1 },
+        x: { type: 'number' },
+        y: { type: 'number' },
+      },
+      required: ['text_id'],
+    },
   },
   {
     name: 'delete_text',
@@ -425,6 +463,42 @@ new lines are kept. Pages are ${PAGE_W} units wide and ${PAGE_H} tall, with rule
   },
 ];
 
+// ----- text style -----
+
+const FONT_NAMES = ['sans', 'serif', 'mono', 'rounded', 'hand'];
+const STYLE_PROPS = {
+  font: { type: 'string', enum: FONT_NAMES, description: 'sans (default, the system font), serif, mono, rounded, or hand (handwriting style).' },
+  size: { type: 'number', minimum: 8, maximum: 96, description: `Font size in page units (default ${TEXT_SIZE}; ruled lines are ${SPACING} apart).` },
+  color: { type: 'string', description: 'Text colour: a CSS colour name or #hex (default a deep purple, #3a2fb0).' },
+  bold: { type: 'boolean' },
+  italic: { type: 'boolean' },
+  align: { type: 'string', enum: ['left', 'center', 'right'], description: 'Within the text\'s width (default left).' },
+  background: { type: 'string', description: 'Highlight colour behind the text (CSS colour or #hex), e.g. #fff3b0. Default none.' },
+  width: { type: 'number', description: 'Width the text wraps to. Default: to the right edge, less a margin.' },
+};
+
+const COLOR = /^(#[0-9a-f]{3,8}|[a-z]{3,20}|rgba?\([\d\s.,%]+\))$/i;
+
+/** The style options given in a tool call, checked (null where given as null, to reset). */
+function styleFrom(a) {
+  const out = {};
+  if (a.font !== undefined) out.font = a.font === null || FONT_NAMES.includes(a.font) ? a.font : bad('font', a.font);
+  if (a.size !== undefined) out.size = a.size === null ? null : clampNum(a.size, 8, 96);
+  if (a.color !== undefined) out.color = a.color === null || COLOR.test(a.color) ? a.color : bad('color', a.color);
+  if (a.background !== undefined) out.bg = a.background === null || COLOR.test(a.background) ? a.background : bad('background', a.background);
+  if (a.bold !== undefined) out.bold = a.bold === null ? null : !!a.bold;
+  if (a.italic !== undefined) out.italic = a.italic === null ? null : !!a.italic;
+  if (a.align !== undefined) out.align = a.align === null || ['left', 'center', 'right'].includes(a.align) ? a.align : bad('align', a.align);
+  return out;
+}
+function bad(name, v) { throw new Error(`${name} can't be ${JSON.stringify(v)}`); }
+const clampNum = (v, lo, hi) => (v == null || !Number.isFinite(+v) ? undefined : Math.min(hi, Math.max(lo, +v)));
+
+function textOut(t) {
+  const { style, created, ...rest } = t;
+  return { ...rest, ...JSON.parse(style || '{}') };
+}
+
 // ----- helpers -----
 
 const text = s => ({ content: [{ type: 'text', text: s }] });
@@ -432,8 +506,10 @@ const text = s => ({ content: [{ type: 'text', text: s }] });
 /** Rough height of wrapped text (the app lays it out exactly when drawing). */
 function textHeight({ text, w, size }) {
   const perLine = Math.max(1, Math.floor(w / (size * 0.52)));
-  const lines = String(text).split('\n').reduce((n, para) => n + Math.max(1, Math.ceil(para.length / perLine)), 0);
-  return lines * size * 1.35;
+  const displays = (String(text).match(/\$\$|\\\[/g) || []).length / 2;
+  const plain = String(text).replace(/\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]/g, '');
+  const lines = plain.split('\n').reduce((n, para) => n + Math.max(1, Math.ceil(para.length / perLine)), 0);
+  return lines * size * 1.5 + displays * size * 3;
 }
 
 function when(ms) {

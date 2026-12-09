@@ -4,6 +4,8 @@
 // Coordinates: strokes are stored in page units (a page is 820 × 1160).
 // On screen, a page point (x, y) is at ((x - ox) * zoom, (y - oy) * zoom).
 
+import { drawText, textHeight, onMathReady } from './text.js';
+
 export const PAGE_W = 820, PAGE_H = 1160, GAP = 28, SPACING = 32;
 const DESK = '#dbdbdb';
 const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
@@ -163,49 +165,11 @@ export function drawPage(ctx, style) {
   }
 }
 
-// ---------- typed text (written by Claude through the sync server) ----------
-// {id, page, x, y, w, size, text}: x, y from the page's top-left corner, w the wrap width.
-
-const TEXT_COLOR = '#3a2fb0';
-const textFont = size => `${size}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
-const measurer = document.createElement('canvas').getContext('2d');
-
-/** Lines of a text wrapped to its width (kept on the text until it changes). */
-function layoutText(t) {
-  if (t._layout?.text === t.text && t._layout.w === t.w && t._layout.size === t.size) return t._layout;
-  measurer.font = textFont(t.size);
-  const fits = str => measurer.measureText(str).width <= t.w;
-  const lines = [];
-  for (const para of String(t.text).split('\n')) {
-    let line = '';
-    for (const word of para.split(/(?<=\s)/)) {
-      if (fits(line + word)) { line += word; continue; }
-      if (line) { lines.push(line.trimEnd()); line = ''; }
-      let w = word;
-      while (!fits(w) && w.length > 1) {        // a word wider than the line
-        let k = w.length - 1;
-        while (k > 1 && !fits(w.slice(0, k))) k--;
-        lines.push(w.slice(0, k)); w = w.slice(k);
-      }
-      line = w;
-    }
-    lines.push(line.trimEnd());
-  }
-  const lineH = t.size * 1.35;
-  return t._layout = { text: t.text, w: t.w, size: t.size, lines, lineH, h: lines.length * lineH };
-}
+// ---------- typed text (see text.js) ----------
 
 /** Where a text sits, in page units from the top of the first page. */
-const textBox = t => ({ x: t.x, y: pageTop(t.page) + t.y, w: t.w, h: layoutText(t).h });
-
-function drawText(ctx, t) {
-  const { lines, lineH } = layoutText(t);
-  const top = pageTop(t.page) + t.y;
-  ctx.font = textFont(t.size);
-  ctx.fillStyle = TEXT_COLOR;
-  ctx.textBaseline = 'top';
-  lines.forEach((line, i) => ctx.fillText(line, t.x, top + i * lineH + (lineH - t.size) / 2));
-}
+const textBox = t => ({ x: t.x - 8, y: pageTop(t.page) + t.y, w: t.w + 16, h: textHeight(t) });
+const placeText = (ctx, t) => drawText(ctx, t, t.x, pageTop(t.page) + t.y);
 
 /** The number of pages holding ink or text. */
 export function pagesUsed(strokes, texts = []) {
@@ -224,7 +188,7 @@ export function renderPageImage(strokes, texts, paper, index, scale = 2) {
   const r = { x: 0, y: top, w: PAGE_W, h: PAGE_H };
   ctx.save();
   ctx.beginPath(); ctx.rect(0, top, PAGE_W, PAGE_H); ctx.clip();
-  for (const t of texts) if (t.page === index) drawText(ctx, t);
+  for (const t of texts) if (t.page === index) placeText(ctx, t);
   for (const s of strokes) if (overlaps(s.b, r)) drawStroke(ctx, s);
   ctx.restore();
   return c;
@@ -296,6 +260,8 @@ export class Editor {
     root.addEventListener('wheel', e => this.#wheel(e), { passive: false });
     root.addEventListener('contextmenu', e => e.preventDefault());
     new ResizeObserver(() => this.resize()).observe(root);
+    // A formula finished drawing: show it.
+    onMathReady(() => { if (this.texts.length) this.requestRender(); });
   }
 
   // ----- note & view -----
@@ -549,7 +515,7 @@ export class Editor {
     }
     for (const t of this.texts) {
       const b = textBox(t);
-      if (overlaps([b.x, b.y, b.x + b.w, b.y + b.h], r)) drawText(ctx, t);
+      if (overlaps([b.x, b.y, b.x + b.w, b.y + b.h], r)) placeText(ctx, t);
     }
     const hidden = this.moving ? this.sel?.set : null;
     for (const s of this.strokes) {

@@ -8,7 +8,7 @@ const root = new URL('..', import.meta.url).pathname;
 const skip = new Set(['server', '.git', '.github', '.gitignore', '.assetsignore', 'node_modules']);
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml',
+  '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8',
 };
 const files = {};
 (function walk(dir) {

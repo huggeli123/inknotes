@@ -1,8 +1,11 @@
 // Keeps the app working offline. Bump VERSION whenever the app's files change,
 // so Home Screen copies pick up the new version on their next launch,
 // and APP_VERSION in js/app.js to match (it's shown in the sidebar).
-const VERSION = 'inknotes-15';
-const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js', 'js/sync.js',
+const VERSION = 'inknotes-16';
+// Big files that rarely change live in their own cache, kept across app versions.
+const VENDOR = 'inknotes-vendor-1';
+const VENDOR_FILES = ['js/vendor/mathjax-tex-svg-full.js'];
+const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js', 'js/sync.js', 'js/text.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 // Install downloads a fresh copy of every file ('reload' skips GitHub Pages'
@@ -10,12 +13,14 @@ const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION)
     .then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))
+    .then(() => caches.open(VENDOR))
+    .then(async c => { for (const f of VENDOR_FILES) if (!(await c.match(f))) await c.add(f).catch(() => {}); })
     .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys()
-    .then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
+    .then(keys => Promise.all(keys.filter(k => k !== VERSION && k !== VENDOR).map(k => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
@@ -25,5 +30,6 @@ self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   e.respondWith(caches.open(VERSION)
     .then(c => c.match(e.request, { ignoreSearch: true }))
+    .then(hit => hit || caches.match(e.request, { ignoreSearch: true, cacheName: VENDOR }))
     .then(hit => hit || fetch(e.request)));
 });

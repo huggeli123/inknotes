@@ -8,6 +8,7 @@
 // creates. Uploads wait while offline and go when the connection is back.
 
 import { PAGE_H, pageTop, packStrokes, unpackStrokes, renderPageImage, pagesUsed } from './editor.js';
+import { ensureMath, textHeight } from './text.js';
 
 // The app is served by the sync server itself; a copy elsewhere (or a test,
 // with localStorage 'inknotes.server') talks to it across the web.
@@ -180,6 +181,7 @@ export class Sync {
     if (!note) return;
     const strokes = this.strokesOf(id) ?? unpackStrokes(await this.store.loadDrawing(id));
     const texts = this.textsFor(id);
+    await ensureMath(texts);   // LaTeX must be ready before the page is drawn
     const pages = pagesUsed(strokes, texts);
     const sent = this.sent[id] ??= { pages: 0, sigs: {} };
     for (let n = 0; n < pages; n++) {
@@ -199,6 +201,17 @@ export class Sync {
     }
     for (const n of Object.keys(sent.sigs)) if (+n >= pages) delete sent.sigs[n];
     if (sent.pages !== pages) { sent.pages = pages; this.dirtyLibrary = true; }
+    // Tell the server how tall each text really is, so Claude places the next one below it.
+    const heights = {};
+    const known = sent.h ??= {};
+    for (const t of texts) {
+      const h = Math.round(textHeight(t));
+      if (known[t.id] !== h) heights[t.id] = known[t.id] = h;
+    }
+    if (Object.keys(heights).length) {
+      await this.#request('/api/texts/heights', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(heights) });
+      save(SENT, this.sent);
+    }
     save(SENT, this.sent);
   }
 
@@ -238,9 +251,11 @@ export class Sync {
   }
 
   #setTexts(id, list) {
-    const clean = list.map(({ id, page, x, y, w, size, text }) => ({ id, page, x, y, w, size, text }));
+    const clean = list.map(({ id, page, x, y, w, size, text, font, color, bold, italic, align, bg }) =>
+      ({ id, page, x, y, w, size, text, font, color, bold, italic, align, bg }));
     if (JSON.stringify(clean) === JSON.stringify(this.textsFor(id))) return;
     if (clean.length) this.texts.set(id, clean); else this.texts.delete(id);
+    if (this.sent[id]) delete this.sent[id].h;   // the server forgets heights of changed texts: send them again
     save(TEXTS, Object.fromEntries(this.texts));
     this.onTexts?.(id);
     this.noteChanged(id);   // so Claude's next look at the page shows the text in place
@@ -263,7 +278,7 @@ function signature(strokes, texts, paper) {
   let h = 2166136261;
   const mix = v => { h = Math.imul(h ^ (v | 0), 16777619); };
   for (const s of strokes) { mix(s.p.length); for (const v of s.b) mix(v * 10); mix(s.w * 10); mix(parseInt(s.c.slice(1), 16)); }
-  for (const t of texts) for (const ch of `${t.id}|${t.y}|${t.text}`) mix(ch.charCodeAt(0));
+  for (const t of texts) for (const ch of JSON.stringify(t, (k, v) => (k[0] === '_' ? undefined : v))) mix(ch.charCodeAt(0));
   for (const ch of paper) mix(ch.charCodeAt(0));
   return `${strokes.length}.${texts.length}.${(h >>> 0).toString(36)}`;
 }
