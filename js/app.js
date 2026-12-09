@@ -30,7 +30,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 8;
+const APP_VERSION = 9;
 let updateNow = false;   // "Check for Update" was chosen: reload as soon as it's in
 $('#version').textContent = `Version ${APP_VERSION}`;
 

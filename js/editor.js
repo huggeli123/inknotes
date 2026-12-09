@@ -10,7 +10,8 @@ const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
 const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
 const HOLD_SLOP = 6;
-const TILE = 512;            // tile size in device pixels         // screen points the Pencil may move during that
+const TILE = 512;
+const PREDICT_MS = 14;       // how far ahead the predicted line reaches (about 2 frames at 120 Hz)            // tile size in device pixels         // screen points the Pencil may move during that
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
 export const contentHeight = n => GAP + Math.max(n, 1) * (PAGE_H + GAP);
@@ -486,6 +487,7 @@ export class Editor {
   #clearLive() {
     if (!this.liveDirty) return;
     this.liveDirty = false;
+    this.predBox = null; this.eraserAt = null;
     for (const c of [this.live, this.pred]) {
       const ctx = c.getContext('2d');
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -536,15 +538,17 @@ export class Editor {
     this.#stopMomentum();
     this.root.setPointerCapture(e.pointerId);
     const pt = this.#point(e);
-    this.pen = { id: e.pointerId, sx: e.clientX, sy: e.clientY, before: this.strokes, last: pt, cancelled: false };
+    this.pen = { id: e.pointerId, sx: e.clientX, sy: e.clientY, before: this.strokes, last: pt, cancelled: false, queue: [],
+      hist: [{ pt, t: e.timeStamp, cx: e.clientX, cy: e.clientY }] };
     clearTimeout(this.holdTimer);
     this.holdTimer = setTimeout(() => this.#hold(), HOLD_MS);
 
     const kind = this.tool.kind;
     if (kind === 'eraser') {
       this.pen.mode = 'erase';
-      this.#erase(pt, pt);
-      this.#drawEraser(e);
+      const dirty = this.#erase(pt, pt);
+      if (dirty) this.#renderRect(dirty);
+      this.#drawEraser(e.clientX, e.clientY);
     } else if (kind === 'lasso') {
       if (this.sel && this.#inSelection(pt)) {
         this.pen.mode = 'move';
@@ -585,9 +589,28 @@ export class Editor {
       this.holdTimer = 0;
     }
     if (pen.cancelled) return;
-    // Every Pencil sample since the last event, not just the newest.
+    // Every Pencil sample since the last event, not just the newest. The
+    // Pencil sends up to 240 a second; they're drawn together once per screen
+    // refresh (#penFrame), which keeps the work per frame small.
     const events = e.getCoalescedEvents?.();
-    const list = events?.length ? events : [e];
+    for (const ev of events?.length ? events : [e]) {
+      pen.queue.push({ pt: this.#point(ev), t: ev.timeStamp || e.timeStamp, cx: ev.clientX, cy: ev.clientY });
+    }
+    pen.event = e;
+    this.penRaf ||= requestAnimationFrame(() => { this.penRaf = 0; this.#penFrame(); });
+  }
+
+  /** Draws the Pencil samples that came in since the last frame. */
+  #penFrame() {
+    const pen = this.pen;
+    if (!pen || pen.cancelled || !pen.queue.length) return;
+    const list = pen.queue;
+    pen.queue = [];
+    for (const q of list) {
+      pen.hist.push(q);
+      if (pen.hist.length > 12) pen.hist.shift();
+    }
+    const last = list[list.length - 1];
 
     if (pen.mode === 'ink') {
       const s = this.cur;
@@ -595,8 +618,7 @@ export class Editor {
       this.#transform(ctx);
       styleFor(ctx, s);
       const minStep = 0.4 / this.zoom;
-      for (const ev of list) {
-        const pt = this.#point(ev);
+      for (const { pt } of list) {
         const n = s.p.length;
         if (Math.hypot(pt.x - s.p[n - 3], pt.y - s.p[n - 2]) < minStep) continue;
         s.p.push(pt.x, pt.y, pt.p);
@@ -610,41 +632,73 @@ export class Editor {
         this.#transform(ctx);
         drawStroke(ctx, s);
       }
-      this.#drawPrediction(e);
+      this.#drawPrediction(pen);
     } else if (pen.mode === 'erase') {
-      for (const ev of list) {
-        const pt = this.#point(ev);
-        this.#erase(pen.last, pt);
+      let dirty = null;
+      for (const { pt } of list) {
+        const d = this.#erase(pen.last, pt);
+        if (d) dirty = union(dirty, d);
         pen.last = pt;
       }
-      this.#drawEraser(e);
+      if (dirty) this.#renderRect(dirty);
+      this.#drawEraser(last.cx, last.cy);
     } else if (pen.mode === 'lasso') {
-      for (const ev of list) pen.path.push(this.#point(ev));
+      for (const { pt } of list) pen.path.push(pt);
       this.#drawLasso();
     } else if (pen.mode === 'move') {
-      const pt = this.#point(e);
-      pen.dx = pt.x - pen.start.x; pen.dy = pt.y - pen.start.y;
+      pen.dx = last.pt.x - pen.start.x; pen.dy = last.pt.y - pen.start.y;
       this.#drawMovingSelection(pen.dx, pen.dy);
     }
   }
 
-  /** Draws where the Pencil is predicted to go, so the line keeps up with the tip. */
-  #drawPrediction(e) {
+  /**
+   * Draws a short guess at where the Pencil is going, so the line keeps up
+   * with the tip (as PencilKit does). Safari usually has no predicted events
+   * to offer, so the guess carries on at the Pencil's recent speed and direction.
+   */
+  #drawPrediction(pen) {
     const ctx = this.#liveCtx(this.pred);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, this.pred.width, this.pred.height);
-    const predicted = e.getPredictedEvents?.();
+    if (this.predBox) {
+      const [x0, y0, x1, y1] = this.predBox;
+      ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
+      this.predBox = null;
+    }
     const s = this.cur;
-    if (!predicted?.length || s.t === 'highlighter') return;
+    if (s.t === 'highlighter') return;
     const n = s.p.length;
     const p = [s.p[n - 3], s.p[n - 2], s.p[n - 1]];
-    for (const ev of predicted) { const pt = this.#point(ev); p.push(pt.x, pt.y, pt.p); }
+    const predicted = pen.event?.getPredictedEvents?.();
+    if (predicted?.length) {
+      for (const ev of predicted) { const pt = this.#point(ev); p.push(pt.x, pt.y, pt.p); }
+    } else {
+      const h = pen.hist, a = h[h.length - 1];
+      const b = [...h].reverse().find(q => a.t - q.t >= 12) ?? h[0];
+      const dt = a.t - b.t;
+      if (!(dt > 0 && dt < 60)) return;
+      let vx = (a.pt.x - b.pt.x) / dt, vy = (a.pt.y - b.pt.y) / dt;
+      // No further than 40 screen points ahead.
+      const far = Math.hypot(vx, vy) * PREDICT_MS * this.zoom;
+      if (far < 1) return;
+      if (far > 40) { vx *= 40 / far; vy *= 40 / far; }
+      for (const f of [0.5, 1]) p.push(s.p[n - 3] + vx * PREDICT_MS * f, s.p[n - 2] + vy * PREDICT_MS * f, s.p[n - 1]);
+    }
     this.#transform(ctx);
     drawStroke(ctx, { ...s, p });
+    // Remember the area drawn on, to clear just that next time.
+    const k = this.zoom * this.dpr, pad = s.w * 1.5 * k + 2;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < p.length; i += 3) {
+      const x = (p[i] - this.ox) * k, y = (p[i + 1] - this.oy) * k;
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+    }
+    this.predBox = [Math.floor(x0 - pad), Math.floor(y0 - pad), Math.ceil(x1 + pad), Math.ceil(y1 + pad)];
   }
 
   #penUp(cancelled) {
     clearTimeout(this.holdTimer); this.holdTimer = 0;
+    // Samples not drawn yet go in before the stroke is finished.
+    if (this.penRaf) { cancelAnimationFrame(this.penRaf); this.penRaf = 0; if (!cancelled) this.#penFrame(); }
     const pen = this.pen;
     this.pen = null;
     if (pen.cancelled || cancelled) {
@@ -718,12 +772,13 @@ export class Editor {
       if (!pieces) { out?.push(s); continue; }
       out ??= strokes.slice(0, i);
       out.push(...pieces);
-      dirty = union(dirty, rectOf(s.b));
+      // A cut only changes the page near the eraser (plus the new round
+      // ends); deleting a whole stroke changes everywhere it was.
+      const m = reach + s.w * 1.3 + 3;
+      dirty = union(dirty, pixel ? { x: minX - m, y: minY - m, w: maxX - minX + 2 * m, h: maxY - minY + 2 * m } : rectOf(s.b));
     }
-    if (out) {
-      this.strokes = out;
-      this.#renderRect(dirty);
-    }
+    if (out) this.strokes = out;
+    return dirty;
   }
 
   #hits(s, a, b, reach) {
@@ -750,13 +805,16 @@ export class Editor {
     return runs.filter(q => q.length >= 6).map(q => makeStroke(s.t, s.c, s.w, q));
   }
 
-  #drawEraser(e) {
+  #drawEraser(clientX, clientY) {
     const ctx = this.#liveCtx();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.viewW, this.viewH);
     const r = this.tool.eraserMode === 'pixel' ? this.tool.eraserWidth / 2 : 6;
+    const x = clientX - this.rect.left, y = clientY - this.rect.top;
+    // Clears only where the circle was.
+    if (this.eraserAt) ctx.clearRect(this.eraserAt.x - r - 3, this.eraserAt.y - r - 3, 2 * r + 6, 2 * r + 6);
+    this.eraserAt = { x, y };
     ctx.beginPath();
-    ctx.arc(e.clientX - this.rect.left, e.clientY - this.rect.top, r, 0, Math.PI * 2);
+    ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.lineWidth = 1;
     ctx.strokeStyle = 'rgba(0,0,0,0.4)';
     ctx.fillStyle = 'rgba(255,255,255,0.25)';
