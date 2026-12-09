@@ -30,9 +30,13 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 10;
-let updateNow = false;   // "Check for Update" was chosen: reload as soon as it's in
+const APP_VERSION = 11;
 $('#version').textContent = `Version ${APP_VERSION}`;
+$('#version').addEventListener('click', async () => {
+  if (!$('#version').classList.contains('ready')) return;
+  await saveNow(); await store.flushLibrary();
+  location.reload();
+});
 
 // ---------- tools ----------
 const TOOLS = [
@@ -323,16 +327,38 @@ const PREDICTION = [['Off', 0], ['Short', 15], ['Medium', 25], ['Long (default)'
   if (saved !== null) editor.predictMs = +saved;
 }
 
-/** Fetches the newest version now; the page reloads into it once it's downloaded. */
+/**
+ * Compares the running version with the newest on the server, and if there's a
+ * newer one, waits for it to download (it may already have, in the background)
+ * and restarts into it.
+ */
 async function checkForUpdate() {
-  const reg = await navigator.serviceWorker?.getRegistration();
-  if (!reg) return location.reload();
+  let latest;
+  try {
+    const text = await (await fetch(`sw.js?check=${Date.now()}`, { cache: 'no-store' })).text();
+    latest = +text.match(/inknotes-(\d+)/)[1];
+  } catch {
+    return alert("Couldn't reach the server to check. Are you online?");
+  }
+  if (!(latest > APP_VERSION)) return alert(`InkNotes is up to date (Version ${APP_VERSION}).`);
+  $('#version').textContent = `Downloading Version ${latest}…`;
+  await restartIntoUpdate(latest);
+}
+
+async function restartIntoUpdate(latest) {
   await saveNow(); await store.flushLibrary();
-  await reg.update().catch(() => {});
-  const next = reg.installing || reg.waiting;
-  if (!next) return alert(`InkNotes is up to date (Version ${APP_VERSION}).`);
-  updateNow = true;
-  if (next.state === 'activated') location.reload();
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (reg) {
+    reg.update().catch(() => {});
+    // Ready once its offline copy is saved and it's in charge (15 s at most).
+    const until = Date.now() + 15000;
+    while (Date.now() < until) {
+      const ready = (await caches.keys()).includes(`inknotes-${latest}`) && !reg.installing && !reg.waiting;
+      if (ready) break;
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+  location.reload();
 }
 
 // ---------- notes ----------
@@ -628,8 +654,11 @@ if ('serviceWorker' in navigator && window.isSecureContext && location.hostname 
   let updateReady = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController) return;
-    if (updateNow || (performance.now() < 8000 && !saveTimer && !document.hidden)) location.reload();
-    else updateReady = true;
+    if (performance.now() < 8000 && !saveTimer && !document.hidden) return location.reload();
+    // Downloaded while in use: say so, and switch when tapped or the app is reopened.
+    updateReady = true;
+    $('#version').textContent = `Version ${APP_VERSION} · Update ready, tap to restart`;
+    $('#version').classList.add('ready');
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady) location.reload(); });
 }
