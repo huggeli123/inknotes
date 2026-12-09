@@ -921,6 +921,22 @@ export class Editor {
     this.render();
   }
 
+  /** The selected strokes as an image on white (for sending to Claude), or null. */
+  selectionImage() {
+    if (!this.sel) return null;
+    const pad = 16, [x0, y0, x1, y1] = this.sel.box;
+    const w = x1 - x0 + 2 * pad, h = y1 - y0 + 2 * pad;
+    const scale = Math.min(3, 2400 / Math.max(w, h));   // sharp, but not huge
+    const c = document.createElement('canvas');
+    c.width = Math.ceil(w * scale); c.height = Math.ceil(h * scale);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.setTransform(scale, 0, 0, scale, (pad - x0) * scale, (pad - y0) * scale);
+    for (const s of this.strokes) if (this.sel.set.has(s)) drawStroke(ctx, s);
+    return c;
+  }
+
   duplicateSelection() {
     if (!this.sel) return;
     const before = this.strokes;

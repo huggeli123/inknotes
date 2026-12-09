@@ -30,7 +30,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 11;
+const APP_VERSION = 12;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -582,7 +582,46 @@ $('#selMenu').addEventListener('click', e => {
   if (act === 'delete') editor.deleteSelection();
   if (act === 'duplicate') editor.duplicateSelection();
   if (act === 'done') editor.clearSelection();
+  if (act === 'claude') showMenu(e.target.closest('button'), CLAUDE_ACTIONS.map(([label, prompt]) => ({
+    label, action: () => sendToClaude(prompt),
+  })));
 });
+
+// ---------- Claude ----------
+// No API key: the selection goes to the Claude app through the share sheet,
+// with an instruction to go with it. "Ask…" sends just the picture, so you can
+// type your own question there.
+const CLAUDE_ACTIONS = [
+  ['Transcribe', 'Transcribe this handwriting into plain text. Keep the line breaks and layout; use Markdown for lists or headings, and LaTeX for any maths.'],
+  ['Solve', 'Solve the problem in this handwritten note. Show the working step by step, and point out any mistakes in what I wrote.'],
+  ['Explain', 'Explain what this handwritten note says, simply and clearly.'],
+  ['Summarize', 'Summarize this handwritten note in a few bullet points.'],
+  ['Ask…', ''],
+];
+
+function sendToClaude(prompt) {
+  const canvas = editor.selectionImage();
+  if (!canvas) return;
+  // Built without waiting on anything: Safari only allows sharing straight
+  // after a tap.
+  const data = atob(canvas.toDataURL('image/png').split(',')[1]);
+  const bytes = new Uint8Array(data.length);
+  for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);
+  const file = new File([bytes], 'handwriting.png', { type: 'image/png' });
+  const share = prompt ? { files: [file], text: prompt } : { files: [file] };
+  if (navigator.canShare?.(share)) {
+    navigator.share(share).catch(err => { if (err.name !== 'AbortError') openClaudeWeb(file, prompt); });
+  } else {
+    openClaudeWeb(file, prompt);
+  }
+}
+
+/** Fallback: the picture goes on the clipboard, and claude.ai opens with the instruction typed in. */
+function openClaudeWeb(file, prompt) {
+  navigator.clipboard?.write?.([new ClipboardItem({ 'image/png': file })]).catch(() => {});
+  window.open(`https://claude.ai/new${prompt ? `?q=${encodeURIComponent(prompt)}` : ''}`, '_blank');
+  alert('The selection is copied. Paste it into the message in Claude.');
+}
 
 // ---------- popover menus ----------
 function showMenu(anchor, items) {

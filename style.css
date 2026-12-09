@@ -162,3 +162,4 @@ body.sidebar-hidden #sidebar { margin-left: calc(-1 * var(--side-w) - 1px); }
 #selMenu button { color: #fff; padding: 10px 16px; font-size: 15px; }
 #selMenu button + button { border-left: 1px solid rgba(255, 255, 255, 0.15); }
 #selMenu .danger { color: #ff6b61 !important; }
+#selMenu [data-sel=claude] { color: #b9b0ff; font-weight: 600; }
