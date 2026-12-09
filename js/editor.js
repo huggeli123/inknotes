@@ -163,6 +163,73 @@ export function drawPage(ctx, style) {
   }
 }
 
+// ---------- typed text (written by Claude through the sync server) ----------
+// {id, page, x, y, w, size, text}: x, y from the page's top-left corner, w the wrap width.
+
+const TEXT_COLOR = '#3a2fb0';
+const textFont = size => `${size}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+const measurer = document.createElement('canvas').getContext('2d');
+
+/** Lines of a text wrapped to its width (kept on the text until it changes). */
+function layoutText(t) {
+  if (t._layout?.text === t.text && t._layout.w === t.w && t._layout.size === t.size) return t._layout;
+  measurer.font = textFont(t.size);
+  const fits = str => measurer.measureText(str).width <= t.w;
+  const lines = [];
+  for (const para of String(t.text).split('\n')) {
+    let line = '';
+    for (const word of para.split(/(?<=\s)/)) {
+      if (fits(line + word)) { line += word; continue; }
+      if (line) { lines.push(line.trimEnd()); line = ''; }
+      let w = word;
+      while (!fits(w) && w.length > 1) {        // a word wider than the line
+        let k = w.length - 1;
+        while (k > 1 && !fits(w.slice(0, k))) k--;
+        lines.push(w.slice(0, k)); w = w.slice(k);
+      }
+      line = w;
+    }
+    lines.push(line.trimEnd());
+  }
+  const lineH = t.size * 1.35;
+  return t._layout = { text: t.text, w: t.w, size: t.size, lines, lineH, h: lines.length * lineH };
+}
+
+/** Where a text sits, in page units from the top of the first page. */
+const textBox = t => ({ x: t.x, y: pageTop(t.page) + t.y, w: t.w, h: layoutText(t).h });
+
+function drawText(ctx, t) {
+  const { lines, lineH } = layoutText(t);
+  const top = pageTop(t.page) + t.y;
+  ctx.font = textFont(t.size);
+  ctx.fillStyle = TEXT_COLOR;
+  ctx.textBaseline = 'top';
+  lines.forEach((line, i) => ctx.fillText(line, t.x, top + i * lineH + (lineH - t.size) / 2));
+}
+
+/** The number of pages holding ink or text. */
+export function pagesUsed(strokes, texts = []) {
+  return Math.max(pagesWithInk(strokes), ...texts.map(t => t.page + 1));
+}
+
+/** One page with its ink and text, as a canvas `scale` × the page size. */
+export function renderPageImage(strokes, texts, paper, index, scale = 2) {
+  const c = document.createElement('canvas');
+  c.width = Math.round(PAGE_W * scale); c.height = Math.round(PAGE_H * scale);
+  const ctx = c.getContext('2d');
+  ctx.scale(scale, scale);
+  drawPage(ctx, paper);
+  const top = pageTop(index);
+  ctx.translate(0, -top);
+  const r = { x: 0, y: top, w: PAGE_W, h: PAGE_H };
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, top, PAGE_W, PAGE_H); ctx.clip();
+  for (const t of texts) if (t.page === index) drawText(ctx, t);
+  for (const s of strokes) if (overlaps(s.b, r)) drawStroke(ctx, s);
+  ctx.restore();
+  return c;
+}
+
 const overlaps = (b, r) => !(b[2] < r.x || b[0] > r.x + r.w || b[3] < r.y || b[1] > r.y + r.h);
 
 function distToSegment(px, py, a, b) {
@@ -194,6 +261,7 @@ const rectOf = b => ({ x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1] });
 export class Editor {
   tool = { kind: 'pen', color: '#000000', width: 3, eraserMode: 'pixel', eraserWidth: 20 };
   strokes = [];
+  texts = [];        // typed text from Claude (see drawText)
   paper = 'lined';
   pageCount = 2;
   zoom = 1; ox = 0; oy = 0;
@@ -232,12 +300,13 @@ export class Editor {
 
   // ----- note & view -----
 
-  setNote(strokes, paper) {
+  setNote(strokes, paper, texts = []) {
     this.strokes = strokes;
+    this.texts = texts;
     this.paper = paper;
     this.undoStack = []; this.redoStack = [];
     this.sel = null; this.onSelection?.(null);
-    this.pageCount = pagesWithInk(strokes) + 1;
+    this.pageCount = pagesUsed(strokes, texts) + 1;
     this.#prepare(strokes);
     this.zoom = this.#fit(); this.ox = 0; this.oy = 0;
     this.#clamp();
@@ -261,6 +330,14 @@ export class Editor {
       if (i < strokes.length) this.prepTimer = setTimeout(chunk, 20);
     };
     this.prepTimer = setTimeout(chunk, 50);
+  }
+
+  /** Claude's text for this note changed. */
+  setTexts(texts) {
+    this.texts = texts;
+    this.pageCount = Math.max(this.pageCount, pagesUsed(this.strokes, texts) + 1);
+    this.#clamp();
+    this.render();
   }
 
   setPaper(paper) { this.paper = paper; this.render(); }
@@ -470,6 +547,10 @@ export class Editor {
       drawPage(ctx, this.paper);
       ctx.restore();
     }
+    for (const t of this.texts) {
+      const b = textBox(t);
+      if (overlaps([b.x, b.y, b.x + b.w, b.y + b.h], r)) drawText(ctx, t);
+    }
     const hidden = this.moving ? this.sel?.set : null;
     for (const s of this.strokes) {
       if (hidden?.has(s) || !overlaps(s.b, r)) continue;
@@ -501,7 +582,7 @@ export class Editor {
     this.undoStack.push(before);
     if (this.undoStack.length > 200) this.undoStack.shift();
     this.redoStack = [];
-    this.pageCount = Math.max(this.pageCount, pagesWithInk(this.strokes) + 1);
+    this.pageCount = Math.max(this.pageCount, pagesUsed(this.strokes, this.texts) + 1);
     this.onChange?.();
   }
 
@@ -921,22 +1002,6 @@ export class Editor {
     this.render();
   }
 
-  /** The selected strokes as an image on white (for sending to Claude), or null. */
-  selectionImage() {
-    if (!this.sel) return null;
-    const pad = 16, [x0, y0, x1, y1] = this.sel.box;
-    const w = x1 - x0 + 2 * pad, h = y1 - y0 + 2 * pad;
-    const scale = Math.min(3, 2400 / Math.max(w, h));   // sharp, but not huge
-    const c = document.createElement('canvas');
-    c.width = Math.ceil(w * scale); c.height = Math.ceil(h * scale);
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, c.width, c.height);
-    ctx.setTransform(scale, 0, 0, scale, (pad - x0) * scale, (pad - y0) * scale);
-    for (const s of this.strokes) if (this.sel.set.has(s)) drawStroke(ctx, s);
-    return c;
-  }
-
   duplicateSelection() {
     if (!this.sel) return;
     const before = this.strokes;
@@ -1139,23 +1204,9 @@ export class Editor {
   // ----- export -----
 
   /** One page with its ink, as a canvas `scale` × the page size. */
-  renderPage(index, scale = 2) {
-    const c = document.createElement('canvas');
-    c.width = PAGE_W * scale; c.height = PAGE_H * scale;
-    const ctx = c.getContext('2d');
-    ctx.scale(scale, scale);
-    drawPage(ctx, this.paper);
-    const top = pageTop(index);
-    ctx.translate(0, -top);
-    const r = { x: 0, y: top, w: PAGE_W, h: PAGE_H };
-    ctx.save();
-    ctx.beginPath(); ctx.rect(0, top, PAGE_W, PAGE_H); ctx.clip();
-    for (const s of this.strokes) if (overlaps(s.b, r)) drawStroke(ctx, s);
-    ctx.restore();
-    return c;
-  }
+  renderPage(index, scale = 2) { return renderPageImage(this.strokes, this.texts, this.paper, index, scale); }
 
-  inkPages() { return pagesWithInk(this.strokes); }
+  inkPages() { return pagesUsed(this.strokes, this.texts); }
 }
 
 // ----- saving -----

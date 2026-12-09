@@ -1,6 +1,7 @@
 import { Store } from './store.js';
 import { Editor, packStrokes, unpackStrokes } from './editor.js';
 import { canvasesToPdf } from './pdf.js';
+import { Sync } from './sync.js';
 
 // ---------- icons (Lucide-style outlines) ----------
 const PATHS = {
@@ -30,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 12;
+const APP_VERSION = 13;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -102,6 +103,50 @@ const editor = new Editor($('#canvas'), {
   onRing: (x, y) => openRing(x, y),
   onSelection: rect => showSelectionMenu(rect),
 });
+
+// ---------- syncing with Claude (see js/sync.js and server/) ----------
+const sync = new Sync({
+  store,
+  strokesOf: id => (id === currentId ? editor.strokes : null),
+  onTexts: id => { if (id === currentId) editor.setTexts(sync.textsFor(id)); },
+  onCreated: note => { if (store.addNote({ id: note.id, title: note.title, folderId: note.folder })) renderTree(); },
+  onStatus: text => { $('#syncStatus').textContent = text; },
+});
+store.onLibraryChange = () => sync.libraryChanged();
+store.onDrawingChange = id => sync.noteChanged(id);
+
+function showClaudePanel() {
+  const panel = $('#claudePanel');
+  const render = (error = '') => {
+    const url = sync.connectorUrl;
+    panel.querySelector('.body').innerHTML = url ? `
+      <p>Your notes sync to your InkNotes server, and Claude can read them and write questions into them.</p>
+      <p><b>Connector address</b> (keep it private: anyone with it can read your notes)</p>
+      <div class="copyrow"><input readonly value="${esc(url)}"><button data-act="copy">Copy</button></div>
+      <p><b>Claude app or claude.ai:</b> Settings → Connectors → Add custom connector. Name it InkNotes, paste the address, and tap Add.</p>
+      <p><b>Claude Code:</b> run <code>claude mcp add --transport http inknotes ${esc(url)}</code></p>
+      <p>Then ask Claude things like “Write 5 differentiation questions in my Calculus note” and later “Check my answers”.</p>` : `
+      <p>Stream your notes to your InkNotes server, so Claude (in the Claude app or Claude Code) can read your handwriting and write questions into your notes.</p>
+      <p class="error">${esc(error)}</p>
+      <button class="primary" data-act="connect">Connect</button>`;
+  };
+  panel.onclick = async e => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'close' || e.target === panel) panel.hidden = true;
+    if (act === 'copy') {
+      const input = panel.querySelector('input');
+      input.select();
+      await navigator.clipboard?.writeText(input.value).catch(() => document.execCommand('copy'));
+      e.target.textContent = 'Copied';
+    }
+    if (act === 'connect') {
+      e.target.disabled = true; e.target.textContent = 'Connecting…';
+      try { await sync.connect(); render(); } catch (err) { render(err.message); }
+    }
+  };
+  render();
+  panel.hidden = false;
+}
 
 function scheduleSave() {
   clearTimeout(saveTimer);
@@ -316,6 +361,7 @@ $('#libraryMore').addEventListener('click', e => showMenu(e.currentTarget, [
     label, checked: editor.predictMs === ms,
     action: () => { editor.predictMs = ms; localStorage.setItem('inknotes.predictMs', ms); },
   }))) },
+  { label: 'Connect to Claude…', action: showClaudePanel },
   { label: 'Check for Update', action: checkForUpdate },
 ]));
 
@@ -371,7 +417,7 @@ async function openNote(id) {
   localStorage.setItem('inknotes.current', id);
   document.body.classList.add('has-note');
   $('#title').value = note.title;
-  editor.setNote(unpackStrokes(await store.loadDrawing(id)), note.paper || 'lined');
+  editor.setNote(unpackStrokes(await store.loadDrawing(id)), note.paper || 'lined', sync.textsFor(id));
   updateUndo();
   renderTree();
 }
@@ -582,46 +628,7 @@ $('#selMenu').addEventListener('click', e => {
   if (act === 'delete') editor.deleteSelection();
   if (act === 'duplicate') editor.duplicateSelection();
   if (act === 'done') editor.clearSelection();
-  if (act === 'claude') showMenu(e.target.closest('button'), CLAUDE_ACTIONS.map(([label, prompt]) => ({
-    label, action: () => sendToClaude(prompt),
-  })));
 });
-
-// ---------- Claude ----------
-// No API key: the selection goes to the Claude app through the share sheet,
-// with an instruction to go with it. "Ask…" sends just the picture, so you can
-// type your own question there.
-const CLAUDE_ACTIONS = [
-  ['Transcribe', 'Transcribe this handwriting into plain text. Keep the line breaks and layout; use Markdown for lists or headings, and LaTeX for any maths.'],
-  ['Solve', 'Solve the problem in this handwritten note. Show the working step by step, and point out any mistakes in what I wrote.'],
-  ['Explain', 'Explain what this handwritten note says, simply and clearly.'],
-  ['Summarize', 'Summarize this handwritten note in a few bullet points.'],
-  ['Ask…', ''],
-];
-
-function sendToClaude(prompt) {
-  const canvas = editor.selectionImage();
-  if (!canvas) return;
-  // Built without waiting on anything: Safari only allows sharing straight
-  // after a tap.
-  const data = atob(canvas.toDataURL('image/png').split(',')[1]);
-  const bytes = new Uint8Array(data.length);
-  for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);
-  const file = new File([bytes], 'handwriting.png', { type: 'image/png' });
-  const share = prompt ? { files: [file], text: prompt } : { files: [file] };
-  if (navigator.canShare?.(share)) {
-    navigator.share(share).catch(err => { if (err.name !== 'AbortError') openClaudeWeb(file, prompt); });
-  } else {
-    openClaudeWeb(file, prompt);
-  }
-}
-
-/** Fallback: the picture goes on the clipboard, and claude.ai opens with the instruction typed in. */
-function openClaudeWeb(file, prompt) {
-  navigator.clipboard?.write?.([new ClipboardItem({ 'image/png': file })]).catch(() => {});
-  window.open(`https://claude.ai/new${prompt ? `?q=${encodeURIComponent(prompt)}` : ''}`, '_blank');
-  alert('The selection is copied. Paste it into the message in Claude.');
-}
 
 // ---------- popover menus ----------
 function showMenu(anchor, items) {
@@ -670,6 +677,7 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
 
 (async () => {
   await store.load();
+  sync.resume();
   editor.setTool(editorTool());
   renderToolbar();
   const last = localStorage.getItem('inknotes.current');

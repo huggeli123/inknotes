@@ -44,6 +44,8 @@ export function defaultTitle(date = new Date()) {
 export class Store {
   folders = [];   // {id, name, parentId, expanded}
   notes = [];     // {id, title, folderId, paper, created, modified}
+  onLibraryChange = null;   // called when folders or notes change (for syncing)
+  onDrawingChange = null;   // called with a note's id when its drawing is saved
   #saveTimer = 0;
 
   async load() {
@@ -54,6 +56,7 @@ export class Store {
 
   /** Saves the folder and note list (soon, batching quick changes). */
   saveLibrary() {
+    this.onLibraryChange?.();
     clearTimeout(this.#saveTimer);
     this.#saveTimer = setTimeout(() => this.flushLibrary(), 150);
   }
@@ -135,7 +138,20 @@ export class Store {
   async loadDrawing(id) { return (await get('drawings', id)) ?? []; }
   saveDrawing(id, strokes) {
     this.updateNote(id, { modified: Date.now() });
-    return put('drawings', id, strokes);
+    const done = put('drawings', id, strokes);
+    this.onDrawingChange?.(id);
+    return done;
+  }
+
+  /** Adds a note made elsewhere (by Claude, through the sync server), keeping its id. */
+  addNote({ id, title, folderId }) {
+    if (this.note(id)) return null;
+    const now = Date.now();
+    const folder = folderId && this.folder(folderId) ? folderId : null;
+    const note = { id, title: title || defaultTitle(), folderId: folder, paper: 'lined', created: now, modified: now };
+    this.notes.push(note);
+    this.saveLibrary();
+    return note;
   }
 
   async exportBackup() {

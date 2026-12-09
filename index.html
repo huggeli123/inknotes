@@ -26,6 +26,7 @@
       </div>
     </header>
     <div id="tree"></div>
+    <div id="syncStatus"></div>
     <div id="version"></div>
   </aside>
   <div id="scrim"></div>
@@ -51,13 +52,18 @@
 
   <div id="ring" hidden></div>
   <div id="selMenu" hidden>
-    <button data-sel="claude">Claude</button>
     <button data-sel="duplicate">Duplicate</button>
     <button data-sel="delete" class="danger">Delete</button>
     <button data-sel="done">Done</button>
   </div>
   <div id="menuShade" hidden></div>
   <div id="menu" hidden></div>
+  <div id="claudePanel" class="panel" hidden>
+    <div class="sheet">
+      <header><h2>Claude</h2><button data-act="close" aria-label="Close">Done</button></header>
+      <div class="body"></div>
+    </div>
+  </div>
   <input id="restoreInput" type="file" accept="application/json,.json" hidden>
 
   <script type="module" src="js/app.js"></script>

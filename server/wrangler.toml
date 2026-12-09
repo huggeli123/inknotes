@@ -1,0 +1,12 @@
+# The InkNotes sync server, a Cloudflare Worker. Deploy with: npx wrangler deploy
+name = "inknotes"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "NOTES"
+class_name = "Notes"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Notes"]

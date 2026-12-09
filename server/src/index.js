@@ -1,0 +1,415 @@
+// InkNotes sync server.
+//
+// The app on the iPad streams its notes here: the folder and note list, an
+// image of each page, and the ink itself (as a backup). Claude sessions reach
+// the notes through the MCP endpoint, a connector in Claude's settings, with
+// tools to list notes, look at their pages, and add typed text to them. Text
+// Claude adds is pushed to the app over a WebSocket and appears straight away.
+//
+// One person, one Durable Object ("main") holding everything in SQLite.
+//
+// Keys: the first app to call /api/claim with a key of its own becomes the
+// owner; the app API then needs that key. The MCP endpoint's address holds a
+// second, random key (/mcp/<key>), which the app shows for pasting into Claude.
+
+import { DurableObject } from 'cloudflare:workers';
+
+const APP_ORIGINS = ['https://huggeli123.github.io', 'http://localhost:8765', 'http://127.0.0.1:8765'];
+
+// Page geometry, in the same units as the app (see js/editor.js).
+const PAGE_W = 820, PAGE_H = 1160, SPACING = 32;
+const TEXT_X = SPACING * 2.5 + 10;   // just right of the margin line
+const TEXT_SIZE = 20;
+
+export default {
+  fetch(req, env) {
+    return env.NOTES.get(env.NOTES.idFromName('main')).fetch(req);
+  },
+};
+
+export class Notes extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    for (const q of [
+      'CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)',
+      'CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, name TEXT, parent TEXT)',
+      // pending: created by Claude, not yet seen in the app's list.
+      `CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT, folder TEXT, paper TEXT,
+        modified INTEGER, pages INTEGER DEFAULT 0, pending INTEGER DEFAULT 0)`,
+      // bottom: lowest ink on the page, in page units from the page's top.
+      `CREATE TABLE IF NOT EXISTS pages (note TEXT, n INTEGER, png BLOB, ink BLOB, bottom REAL DEFAULT 0,
+        updated INTEGER, PRIMARY KEY (note, n))`,
+      `CREATE TABLE IF NOT EXISTS texts (id TEXT PRIMARY KEY, note TEXT, page INTEGER, x REAL, y REAL,
+        w REAL, size REAL, text TEXT, created INTEGER)`,
+    ]) this.sql.exec(q);
+  }
+
+  #kv(k, v) {
+    if (v === undefined) return this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v;
+    this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, v);
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    try {
+      if (path.startsWith('/mcp/')) {
+        const key = this.#kv('mcpKey');
+        if (!key || path !== `/mcp/${key}`) return new Response('Not found', { status: 404 });
+        return await this.#mcp(req);
+      }
+      if (path.startsWith('/api/')) {
+        const cors = corsHeaders(req);
+        if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+        const res = await this.#api(req, url);
+        for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
+        return res;
+      }
+      if (path === '/') return new Response('InkNotes sync server\n');
+      return new Response('Not found', { status: 404 });
+    } catch (err) {
+      return Response.json({ error: String(err?.message || err) }, { status: 500 });
+    }
+  }
+
+  // ----- the app's API -----
+
+  async #api(req, url) {
+    const path = url.pathname, m = req.method;
+
+    if (path === '/api/claim' && m === 'POST') {
+      const { key } = await req.json();
+      if (typeof key !== 'string' || key.length < 32) return Response.json({ error: 'bad key' }, { status: 400 });
+      const owner = this.#kv('appKey');
+      if (owner && owner !== key) return Response.json({ error: 'This server already belongs to another copy of the app.' }, { status: 403 });
+      if (!owner) { this.#kv('appKey', key); this.#kv('mcpKey', randomKey()); }
+      return Response.json({ mcp: `${url.origin}/mcp/${this.#kv('mcpKey')}` });
+    }
+
+    const given = path === '/api/ws' ? url.searchParams.get('key') : req.headers.get('authorization')?.replace(/^Bearer /, '');
+    if (!given || given !== this.#kv('appKey')) return Response.json({ error: 'not allowed' }, { status: 401 });
+
+    if (path === '/api/ws') {
+      if (req.headers.get('upgrade') !== 'websocket') return new Response('Expected a WebSocket', { status: 426 });
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server);
+      server.send(JSON.stringify(this.#everything()));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (path === '/api/library' && m === 'PUT') {
+      const { folders = [], notes = [] } = await req.json();
+      this.sql.exec('DELETE FROM folders');
+      for (const f of folders) this.sql.exec('INSERT INTO folders VALUES (?, ?, ?)', f.id, f.name, f.parentId ?? null);
+      const ids = new Set(notes.map(n => n.id));
+      for (const n of notes) {
+        this.sql.exec(`INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?, ?, ?, ?, ?, ?, 0)
+          ON CONFLICT (id) DO UPDATE SET title = excluded.title, folder = excluded.folder, paper = excluded.paper,
+          modified = excluded.modified, pages = COALESCE(?, notes.pages), pending = 0`,
+          n.id, n.title, n.folderId ?? null, n.paper ?? 'lined', n.modified ?? 0, n.pages ?? 0, n.pages ?? null);
+        if (n.pages != null) this.sql.exec('DELETE FROM pages WHERE note = ? AND n >= ?', n.id, n.pages);
+      }
+      // Notes deleted in the app go here too (but not ones Claude just made).
+      for (const { id } of this.sql.exec('SELECT id FROM notes WHERE pending = 0').toArray()) {
+        if (!ids.has(id)) this.#forget(id);
+      }
+      return Response.json({ ok: true });
+    }
+
+    const page = path.match(/^\/api\/notes\/([\w-]+)\/pages\/(\d+)\/(image|ink)$/);
+    if (page && m === 'PUT') {
+      const [, note, n, kind] = page;
+      const body = new Uint8Array(await req.arrayBuffer());
+      if (body.length > 1.8e6) return Response.json({ error: 'too big' }, { status: 413 });
+      this.sql.exec('INSERT OR IGNORE INTO pages (note, n, updated) VALUES (?, ?, ?)', note, +n, Date.now());
+      if (kind === 'image') {
+        const bottom = +(req.headers.get('x-bottom') || 0);
+        this.sql.exec('UPDATE pages SET png = ?, bottom = ?, updated = ? WHERE note = ? AND n = ?', body, bottom, Date.now(), note, +n);
+      } else {
+        this.sql.exec('UPDATE pages SET ink = ? WHERE note = ? AND n = ?', body, note, +n);
+      }
+      return Response.json({ ok: true });
+    }
+
+    return Response.json({ error: 'not found' }, { status: 404 });
+  }
+
+  #forget(id) {
+    this.sql.exec('DELETE FROM notes WHERE id = ?', id);
+    this.sql.exec('DELETE FROM pages WHERE note = ?', id);
+    this.sql.exec('DELETE FROM texts WHERE note = ?', id);
+  }
+
+  /** What the app is sent when it connects: all of Claude's text, and notes Claude made. */
+  #everything() {
+    return {
+      type: 'all',
+      texts: this.sql.exec('SELECT id, note, page, x, y, w, size, text FROM texts ORDER BY created').toArray(),
+      created: this.sql.exec('SELECT id, title, folder FROM notes WHERE pending = 1').toArray(),
+    };
+  }
+
+  #broadcast(msg) {
+    const data = JSON.stringify(msg);
+    for (const ws of this.ctx.getWebSockets()) { try { ws.send(data); } catch {} }
+  }
+
+  #textsChanged(note) {
+    this.#broadcast({ type: 'texts', note, texts: this.sql.exec('SELECT id, note, page, x, y, w, size, text FROM texts WHERE note = ? ORDER BY created', note).toArray() });
+  }
+
+  webSocketMessage(ws, msg) { if (msg === 'ping') ws.send('pong'); }
+  webSocketClose(ws, code) { try { ws.close(code); } catch {} }
+
+  // ----- MCP (for Claude) -----
+
+  async #mcp(req) {
+    if (req.method === 'GET') return new Response('Use POST', { status: 405, headers: { Allow: 'POST' } });
+    if (req.method === 'DELETE') return new Response(null, { status: 204 });
+    if (req.method !== 'POST') return new Response('Use POST', { status: 405 });
+    const body = await req.json();
+    const one = async msg => {
+      if (msg.id === undefined || msg.id === null) return null; // a notification
+      try {
+        return { jsonrpc: '2.0', id: msg.id, result: await this.#rpc(msg.method, msg.params ?? {}) };
+      } catch (err) {
+        return { jsonrpc: '2.0', id: msg.id, error: { code: err.code ?? -32603, message: String(err.message || err) } };
+      }
+    };
+    const out = Array.isArray(body) ? (await Promise.all(body.map(one))).filter(Boolean) : await one(body);
+    if (!out || (Array.isArray(out) && !out.length)) return new Response(null, { status: 202 });
+    return Response.json(out);
+  }
+
+  async #rpc(method, params) {
+    if (method === 'initialize') {
+      return {
+        protocolVersion: params.protocolVersion || '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'inknotes', version: '1.0.0' },
+        instructions: INSTRUCTIONS,
+      };
+    }
+    if (method === 'ping') return {};
+    if (method === 'tools/list') return { tools: TOOLS };
+    if (method === 'tools/call') {
+      const fn = this.tools[params.name];
+      if (!fn) throw Object.assign(new Error(`Unknown tool ${params.name}`), { code: -32602 });
+      try {
+        return await fn.call(this, params.arguments ?? {});
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err.message || err) }], isError: true };
+      }
+    }
+    throw Object.assign(new Error(`Unknown method ${method}`), { code: -32601 });
+  }
+
+  #note(id) {
+    const note = this.sql.exec('SELECT * FROM notes WHERE id = ?', id).toArray()[0];
+    if (!note) throw new Error(`No note with id ${id}. Use list_notes to see the notes.`);
+    return note;
+  }
+
+  #pageCount(id) {
+    const n = this.#note(id).pages || 0;
+    const p = this.sql.exec('SELECT MAX(n) AS m FROM pages WHERE note = ?', id).toArray()[0]?.m;
+    const t = this.sql.exec('SELECT MAX(page) AS m FROM texts WHERE note = ?', id).toArray()[0]?.m;
+    return Math.max(n, (p ?? -1) + 1, (t ?? -1) + 1, 1);
+  }
+
+  /** Lowest point used on a page (ink or text), in page units. */
+  #bottom(note, page) {
+    let y = this.sql.exec('SELECT bottom FROM pages WHERE note = ? AND n = ?', note, page).toArray()[0]?.bottom ?? 0;
+    for (const t of this.sql.exec('SELECT * FROM texts WHERE note = ? AND page = ?', note, page).toArray()) {
+      y = Math.max(y, t.y + textHeight(t));
+    }
+    return y;
+  }
+
+  tools = {
+    async list_notes() {
+      const folders = this.sql.exec('SELECT * FROM folders').toArray();
+      const notes = this.sql.exec('SELECT * FROM notes ORDER BY modified DESC').toArray();
+      if (!notes.length) return text('There are no notes yet (or the app has not synced). The app syncs while it is open and online.');
+      const lines = [];
+      const list = (folder, depth) => {
+        const pad = '  '.repeat(depth);
+        for (const n of notes.filter(n => (n.folder ?? null) === folder)) {
+          lines.push(`${pad}- "${n.title}" (id ${n.id}, ${this.#pageCount(n.id)} page(s), changed ${when(n.modified)})`);
+        }
+        for (const f of folders.filter(f => (f.parent ?? null) === folder).sort((a, b) => a.name.localeCompare(b.name))) {
+          lines.push(`${pad}Folder "${f.name}" (id ${f.id}):`);
+          list(f.id, depth + 1);
+        }
+      };
+      list(null, 0);
+      return text(lines.join('\n'));
+    },
+
+    async view_note({ note_id, pages }) {
+      const note = this.#note(note_id);
+      const count = this.#pageCount(note_id);
+      let wanted = Array.isArray(pages) && pages.length ? pages.map(p => p - 1) : [...Array(count).keys()];
+      wanted = wanted.filter(n => n >= 0 && n < count);
+      const more = wanted.length > 4 ? `Showing the last 4 of pages ${wanted.map(n => n + 1).join(', ')}; ask for others with "pages". ` : '';
+      wanted = wanted.slice(-4);
+      const content = [{ type: 'text', text: `Note "${note.title}" (id ${note.id}), ${count} page(s). ${more}Each page is ${PAGE_W} × ${PAGE_H} units; images are scaled.` }];
+      for (const n of wanted) {
+        const row = this.sql.exec('SELECT png, updated FROM pages WHERE note = ? AND n = ?', note_id, n).toArray()[0];
+        const texts = this.sql.exec('SELECT * FROM texts WHERE note = ? AND page = ? ORDER BY y', note_id, n).toArray();
+        let caption = `Page ${n + 1}` + (row?.updated ? ` (image from ${when(row.updated)})` : ' (no image yet: empty, or not synced yet)');
+        if (texts.length) caption += '\nYour text on this page:\n' + texts.map(t => `- id ${t.id} at y=${Math.round(t.y)}: ${JSON.stringify(t.text)}`).join('\n');
+        content.push({ type: 'text', text: caption });
+        if (row?.png) content.push({ type: 'image', data: base64(row.png), mimeType: 'image/png' });
+      }
+      return { content };
+    },
+
+    async add_text({ note_id, text: body, page, y, x }) {
+      this.#note(note_id);
+      if (typeof body !== 'string' || !body.trim()) throw new Error('text is empty');
+      let n = page ? page - 1 : this.#pageCount(note_id) - 1;
+      if (n < 0) throw new Error('page starts at 1');
+      const size = TEXT_SIZE;
+      const left = x ?? TEXT_X;
+      const w = PAGE_W - left - 40;
+      const h = textHeight({ text: body, w, size });
+      let top = y ?? Math.max(SPACING * 3 - size, this.#bottom(note_id, n) + SPACING);
+      // No room left on the page: start the next one.
+      if (y == null && top + h > PAGE_H - 40) { n += 1; top = SPACING * 3 - size; }
+      const id = randomKey().slice(0, 10);
+      this.sql.exec('INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', id, note_id, n, left, top, w, size, body, Date.now());
+      this.#textsChanged(note_id);
+      return text(`Added text ${id} on page ${n + 1} at y=${Math.round(top)}. It shows in the app right away (if the app is open).`);
+    },
+
+    async edit_text({ text_id, text: body }) {
+      const t = this.sql.exec('SELECT * FROM texts WHERE id = ?', text_id).toArray()[0];
+      if (!t) throw new Error(`No text with id ${text_id}`);
+      this.sql.exec('UPDATE texts SET text = ? WHERE id = ?', body, text_id);
+      this.#textsChanged(t.note);
+      return text(`Changed text ${text_id}.`);
+    },
+
+    async delete_text({ text_id }) {
+      const t = this.sql.exec('SELECT * FROM texts WHERE id = ?', text_id).toArray()[0];
+      if (!t) throw new Error(`No text with id ${text_id}`);
+      this.sql.exec('DELETE FROM texts WHERE id = ?', text_id);
+      this.#textsChanged(t.note);
+      return text(`Deleted text ${text_id}.`);
+    },
+
+    async create_note({ title, folder_id }) {
+      if (folder_id && !this.sql.exec('SELECT id FROM folders WHERE id = ?', folder_id).toArray().length) {
+        throw new Error(`No folder with id ${folder_id}`);
+      }
+      const id = crypto.randomUUID();
+      const t = String(title || 'New note');
+      this.sql.exec('INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?, ?, ?, ?, ?, 1, 1)',
+        id, t, folder_id ?? null, 'lined', Date.now());
+      this.#broadcast({ type: 'created', note: { id, title: t, folder: folder_id ?? null } });
+      return text(`Created note "${t}" with id ${id}. Add text to it with add_text.`);
+    },
+  };
+}
+
+const INSTRUCTIONS = `InkNotes is a handwriting notes app on the user's iPad. These tools see the same notes: \
+pages of handwriting (as images) and typed text you add. Typical use: write questions into a note with add_text, \
+let the user answer by hand, then look at their answers with view_note. Text you add appears in the app at once. \
+Page images refresh a couple of seconds after the user stops writing, while the app is open and online.`;
+
+const TOOLS = [
+  {
+    name: 'list_notes',
+    description: 'Lists the folders and notes, with each note\'s id, page count and when it last changed.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'view_note',
+    description: 'Shows pages of a note as images of the handwriting (and your own typed text on them, with ids). By default all pages, up to the last 4.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note_id: { type: 'string' },
+        pages: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'Page numbers to show, from 1.' },
+      },
+      required: ['note_id'],
+    },
+  },
+  {
+    name: 'add_text',
+    description: `Writes typed text into a note, e.g. a question or a hint. By default it goes below everything \
+already on the last page (or on a new page when full), leaving room under it for the user to write. Plain text; \
+new lines are kept. Pages are ${PAGE_W} units wide and ${PAGE_H} tall, with ruled lines every ${SPACING}.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note_id: { type: 'string' },
+        text: { type: 'string' },
+        page: { type: 'integer', minimum: 1, description: 'Page to write on, from 1. Default: the last page.' },
+        y: { type: 'number', description: 'Distance from the top of the page to the top of the text. Default: below what is there.' },
+        x: { type: 'number', description: `Distance from the left edge. Default ${TEXT_X} (just right of the margin).` },
+      },
+      required: ['note_id', 'text'],
+    },
+  },
+  {
+    name: 'edit_text',
+    description: 'Changes the wording of text you added earlier.',
+    inputSchema: { type: 'object', properties: { text_id: { type: 'string' }, text: { type: 'string' } }, required: ['text_id', 'text'] },
+  },
+  {
+    name: 'delete_text',
+    description: 'Removes text you added earlier.',
+    inputSchema: { type: 'object', properties: { text_id: { type: 'string' } }, required: ['text_id'] },
+  },
+  {
+    name: 'create_note',
+    description: 'Creates a new, empty note (in a folder, if given). It appears in the app when the app is open.',
+    inputSchema: { type: 'object', properties: { title: { type: 'string' }, folder_id: { type: 'string' } }, required: ['title'] },
+  },
+];
+
+// ----- helpers -----
+
+const text = s => ({ content: [{ type: 'text', text: s }] });
+
+/** Rough height of wrapped text (the app lays it out exactly when drawing). */
+function textHeight({ text, w, size }) {
+  const perLine = Math.max(1, Math.floor(w / (size * 0.52)));
+  const lines = String(text).split('\n').reduce((n, para) => n + Math.max(1, Math.ceil(para.length / perLine)), 0);
+  return lines * size * 1.35;
+}
+
+function when(ms) {
+  if (!ms) return 'never';
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 90) return `${s} s ago`;
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+function randomKey() {
+  const b = crypto.getRandomValues(new Uint8Array(24));
+  return [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+function base64(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function corsHeaders(req) {
+  const origin = req.headers.get('origin');
+  return {
+    'Access-Control-Allow-Origin': APP_ORIGINS.includes(origin) ? origin : APP_ORIGINS[0],
+    'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Bottom',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
