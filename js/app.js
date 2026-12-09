@@ -587,6 +587,19 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
 })();
 
 if ('serviceWorker' in navigator && window.isSecureContext && location.hostname !== 'localhost') {
-  navigator.serviceWorker.register('sw.js');
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    // Look for a new version whenever the app comes back to the front.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update(); });
+  });
+  // A new version took over. Switch to it right away if the app only just
+  // opened and nothing is unsaved; otherwise the next time it comes back.
+  const hadController = !!navigator.serviceWorker.controller;
+  let updateReady = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    if (performance.now() < 8000 && !saveTimer && !document.hidden) location.reload();
+    else updateReady = true;
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady) location.reload(); });
 }
 

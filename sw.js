@@ -1,11 +1,15 @@
 // Keeps the app working offline. Bump VERSION whenever the app's files change,
 // so Home Screen copies pick up the new version on their next launch.
-const VERSION = 'inknotes-3';
+const VERSION = 'inknotes-4';
 const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
+// Install downloads a fresh copy of every file ('reload' skips GitHub Pages'
+// 10-minute browser cache, which otherwise hands back the old files).
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION)
+    .then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -14,14 +18,11 @@ self.addEventListener('activate', e => {
     .then(() => self.clients.claim()));
 });
 
-// Network first (so updates show up), falling back to the saved copy offline.
+// Cache first: the app opens instantly, without waiting on the network.
+// Updates arrive through a new VERSION of this file (the page reloads into it).
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
-  e.respondWith(fetch(e.request)
-    .then(res => {
-      const copy = res.clone();
-      caches.open(VERSION).then(c => c.put(e.request, copy));
-      return res;
-    })
-    .catch(() => caches.match(e.request, { ignoreSearch: true })));
+  e.respondWith(caches.open(VERSION)
+    .then(c => c.match(e.request, { ignoreSearch: true }))
+    .then(hit => hit || fetch(e.request)));
 });
