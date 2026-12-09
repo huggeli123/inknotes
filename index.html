@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <!-- No viewport-fit=cover: the system keeps the status bar strip solid, so
+       iPadOS 26 does not blur the app content that would scroll under it. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>InkNotes</title>
   <!-- Added to the Home Screen it opens full screen, like an app. -->
   <meta name="apple-mobile-web-app-capable" content="yes">
