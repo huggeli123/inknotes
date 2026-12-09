@@ -9,9 +9,8 @@ const DESK = '#dbdbdb';
 const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
 const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
-const HOLD_SLOP = 6;
-const TILE = 512;
-const PREDICT_MS = 14;       // how far ahead the predicted line reaches (about 2 frames at 120 Hz)            // tile size in device pixels         // screen points the Pencil may move during that
+const HOLD_SLOP = 6;         // screen points the Pencil may move during that
+const TILE = 512;            // tile size in device pixels
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
 export const contentHeight = n => GAP + Math.max(n, 1) * (PAGE_H + GAP);
@@ -201,6 +200,7 @@ export class Editor {
   viewW = 0; viewH = 0; dpr = 1;
   undoStack = []; redoStack = [];
   sel = null;        // {set: Set of strokes, box: [x0, y0, x1, y1]}
+  predictMs = 35;    // how far ahead (in time) the predicted line reaches; 0 = off
 
   constructor(root, { onChange, onRing, onSelection, fingerDraws = false }) {
     this.root = root;
@@ -665,7 +665,7 @@ export class Editor {
       this.predBox = null;
     }
     const s = this.cur;
-    if (s.t === 'highlighter') return;
+    if (s.t === 'highlighter' || !this.predictMs) return;
     const n = s.p.length;
     const p = [s.p[n - 3], s.p[n - 2], s.p[n - 1]];
     const predicted = pen.event?.getPredictedEvents?.();
@@ -677,11 +677,11 @@ export class Editor {
       const dt = a.t - b.t;
       if (!(dt > 0 && dt < 60)) return;
       let vx = (a.pt.x - b.pt.x) / dt, vy = (a.pt.y - b.pt.y) / dt;
-      // No further than 40 screen points ahead.
-      const far = Math.hypot(vx, vy) * PREDICT_MS * this.zoom;
+      // No further than 100 screen points ahead.
+      const ms = this.predictMs, far = Math.hypot(vx, vy) * ms * this.zoom;
       if (far < 1) return;
-      if (far > 40) { vx *= 40 / far; vy *= 40 / far; }
-      for (const f of [0.5, 1]) p.push(s.p[n - 3] + vx * PREDICT_MS * f, s.p[n - 2] + vy * PREDICT_MS * f, s.p[n - 1]);
+      if (far > 100) { vx *= 100 / far; vy *= 100 / far; }
+      for (const f of [0.5, 1]) p.push(s.p[n - 3] + vx * ms * f, s.p[n - 2] + vy * ms * f, s.p[n - 1]);
     }
     this.#transform(ctx);
     drawStroke(ctx, { ...s, p });

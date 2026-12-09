@@ -30,7 +30,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 9;
+const APP_VERSION = 10;
 let updateNow = false;   // "Check for Update" was chosen: reload as soon as it's in
 $('#version').textContent = `Version ${APP_VERSION}`;
 
@@ -308,8 +308,20 @@ $('#newFolder').addEventListener('click', () => newFolder());
 $('#libraryMore').addEventListener('click', e => showMenu(e.currentTarget, [
   { label: 'Back Up All Notes…', action: backup },
   { label: 'Restore from Backup…', action: () => $('#restoreInput').click() },
+  { label: 'Ink Prediction…', action: () => showMenu($('#libraryMore'), PREDICTION.map(([label, ms]) => ({
+    label, checked: editor.predictMs === ms,
+    action: () => { editor.predictMs = ms; localStorage.setItem('inknotes.predictMs', ms); },
+  }))) },
   { label: 'Check for Update', action: checkForUpdate },
 ]));
+
+// How far ahead of the Pencil the ink is guessed. Longer keeps up better with
+// the tip but overshoots more on sharp turns.
+const PREDICTION = [['Off', 0], ['Short', 15], ['Medium', 25], ['Long (default)', 35], ['Longer', 50], ['Longest', 70]];
+{
+  const saved = localStorage.getItem('inknotes.predictMs');
+  if (saved !== null) editor.predictMs = +saved;
+}
 
 /** Fetches the newest version now; the page reloads into it once it's downloaded. */
 async function checkForUpdate() {
