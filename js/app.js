@@ -1,7 +1,7 @@
 import { Store } from './store.js';
 import { Editor, packStrokes, unpackStrokes } from './editor.js';
 import { canvasesToPdf } from './pdf.js';
-import { Sync } from './sync.js';
+import { Sync, HOME } from './sync.js';
 
 // ---------- icons (Lucide-style outlines) ----------
 const PATHS = {
@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 14;
+const APP_VERSION = 15;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -113,35 +113,65 @@ const sync = new Sync({
   onStatus: text => { $('#syncStatus').textContent = text; },
 });
 store.onLibraryChange = () => sync.libraryChanged();
+if (location.host !== new URL(HOME).host && !location.host.startsWith('localhost') && !location.host.startsWith('127.')) {
+  const banner = document.createElement('div');
+  banner.id = 'moveBanner';
+  banner.textContent = 'InkNotes has moved to a new address, with your notes stored online. Tap to move.';
+  banner.onclick = () => showClaudePanel();
+  $('#tree').before(banner);
+}
 store.onDrawingChange = id => sync.noteChanged(id);
 
 function showClaudePanel() {
   const panel = $('#claudePanel');
-  const render = (error = '') => {
+  const moved = location.host !== new URL(HOME).host;
+  const render = (error = '', code = null) => {
     const url = sync.connectorUrl;
+    const moveNote = moved ? `<p class="note">InkNotes now lives at <b>${esc(new URL(HOME).host)}</b>. To move: ${url ? '' : 'tap <b>Connect</b>, then '}tap <b>Show a code</b> below,
+      open <a href="${HOME}" target="_blank">${esc(new URL(HOME).host)}</a> in Safari, tap Share → Add to Home Screen, open it,
+      and enter the code under Connect to Claude. Your notes come across. Then delete this old icon.</p>` : '';
     panel.querySelector('.body').innerHTML = url ? `
-      <p>Your notes sync to your InkNotes server, and Claude can read them and write questions into them.</p>
+      ${moveNote}
+      <p>Your notes are stored on your InkNotes server, and Claude can read them and write questions into them.</p>
       <p><b>Connector address</b> (keep it private: anyone with it can read your notes)</p>
       <div class="copyrow"><input readonly value="${esc(url)}"><button data-act="copy">Copy</button></div>
       <p><b>Claude app or claude.ai:</b> Settings → Connectors → Add custom connector. Name it InkNotes, paste the address, and tap Add.</p>
       <p><b>Claude Code:</b> run <code>claude mcp add --transport http inknotes ${esc(url)}</code></p>
-      <p>Then ask Claude things like “Write 5 differentiation questions in my Calculus note” and later “Check my answers”.</p>` : `
-      <p>Stream your notes to your InkNotes server, so Claude (in the Claude app or Claude Code) can read your handwriting and write questions into your notes.</p>
-      <p class="error">${esc(error)}</p>
-      <button class="primary" data-act="connect">Connect</button>`;
+      <p>Then ask Claude things like “Write 5 differentiation questions in my Calculus note” and later “Check my answers”.</p>
+      <p><b>Another device or a new install</b></p>
+      ${code ? `<p class="code">${esc(code)}</p><p>Enter this under Connect to Claude on the other device, within 10 minutes.</p>`
+        : '<button class="secondary" data-act="pair">Show a code</button>'}
+      <p class="error">${esc(error)}</p>` : `
+      ${moveNote}
+      <p>Store your notes on your InkNotes server, so Claude (in the Claude app or Claude Code) can read your handwriting and write questions into your notes.</p>
+      <button class="primary" data-act="connect">Connect</button>
+      <p><b>Already set up on another device?</b> Show a code there (Connect to Claude → Show a code) and enter it here. Its notes are downloaded to this device.</p>
+      <div class="copyrow"><input inputmode="numeric" maxlength="6" placeholder="6-digit code" class="codein"><button data-act="link">Link</button></div>
+      <p class="error">${esc(error)}</p>`;
   };
   panel.onclick = async e => {
-    const act = e.target.closest('[data-act]')?.dataset.act;
+    const btn = e.target.closest('[data-act]');
+    const act = btn?.dataset.act;
     if (act === 'close' || e.target === panel) panel.hidden = true;
     if (act === 'copy') {
       const input = panel.querySelector('input');
       input.select();
       await navigator.clipboard?.writeText(input.value).catch(() => document.execCommand('copy'));
-      e.target.textContent = 'Copied';
+      btn.textContent = 'Copied';
     }
-    if (act === 'connect') {
-      e.target.disabled = true; e.target.textContent = 'Connecting…';
-      try { await sync.connect(); render(); } catch (err) { render(err.message); }
+    if (act === 'pair') {
+      try { render('', (await sync.pairCode()).code); } catch (err) { render(err.message); }
+    }
+    if (act === 'connect' || act === 'link') {
+      const code = panel.querySelector('.codein')?.value.trim();
+      btn.disabled = true; btn.textContent = act === 'link' ? 'Downloading notes…' : 'Connecting…';
+      try {
+        if (act === 'link') { await sync.link(code); renderTree(); } else await sync.connect();
+        render();
+      } catch (err) {
+        render(act === 'connect' && /belongs/.test(err.message)
+          ? 'Your notes server is already set up from another device. Enter a code from it below.' : err.message);
+      }
     }
   };
   render();

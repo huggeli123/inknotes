@@ -9,10 +9,14 @@
 // One person, one Durable Object ("main") holding everything in SQLite.
 //
 // Keys: the first app to call /api/claim with a key of its own becomes the
-// owner; the app API then needs that key. The MCP endpoint's address holds a
-// second, random key (/mcp/<key>), which the app shows for pasting into Claude.
+// owner; the app API then needs that key. Another device (or a fresh install)
+// links with a 6-digit code the connected app shows (/api/pair, /api/link) and
+// gets the same key; it then downloads the notes (/api/library, .../ink).
+// The MCP endpoint's address holds a second, random key (/mcp/<key>), which
+// the app shows for pasting into Claude.
 
 import { DurableObject } from 'cloudflare:workers';
+import { APP_FILES } from './app-files.js';
 
 const APP_ORIGINS = ['https://huggeli123.github.io', 'http://localhost:8765', 'http://127.0.0.1:8765'];
 
@@ -23,9 +27,26 @@ const TEXT_SIZE = 20;
 
 export default {
   fetch(req, env) {
-    return env.NOTES.get(env.NOTES.idFromName('main')).fetch(req);
+    const { pathname } = new URL(req.url);
+    // The app's own files come from the static assets; everything else is the notes.
+    if (pathname.startsWith('/api/') || pathname.startsWith('/mcp/')) {
+      return env.NOTES.get(env.NOTES.idFromName('main')).fetch(req);
+    }
+    return serveApp(req);
   },
 };
+
+/** The app's own files, built into src/app-files.js by build-app.mjs. */
+function serveApp(req) {
+  let { pathname } = new URL(req.url);
+  if (pathname.endsWith('/')) pathname += 'index.html';
+  const file = APP_FILES[pathname.replace(/^\/+/, '')];
+  if (!file) return new Response('Not found', { status: 404 });
+  const headers = { 'Content-Type': file.type, ETag: `"${file.hash}"`, 'Cache-Control': 'no-cache' };
+  if (req.headers.get('if-none-match') === headers.ETag) return new Response(null, { status: 304, headers });
+  const body = Uint8Array.from(atob(file.body), c => c.charCodeAt(0));
+  return new Response(body, { headers });
+}
 
 export class Notes extends DurableObject {
   constructor(ctx, env) {
@@ -87,6 +108,19 @@ export class Notes extends DurableObject {
       return Response.json({ mcp: `${url.origin}/mcp/${this.#kv('mcpKey')}` });
     }
 
+    if (path === '/api/link' && m === 'POST') {
+      const { code } = await req.json();
+      const pair = JSON.parse(this.#kv('pair') || 'null');
+      const tries = +(this.#kv('pairTries') || 0);
+      if (!pair || Date.now() > pair.expires || tries >= 5) return Response.json({ error: 'That code has expired. Show a new one on your other device.' }, { status: 403 });
+      if (String(code).trim() !== pair.code) {
+        this.#kv('pairTries', String(tries + 1));
+        return Response.json({ error: 'That code is not right.' }, { status: 403 });
+      }
+      this.#kv('pair', 'null');
+      return Response.json({ key: this.#kv('appKey'), mcp: `${url.origin}/mcp/${this.#kv('mcpKey')}` });
+    }
+
     const given = path === '/api/ws' ? url.searchParams.get('key') : req.headers.get('authorization')?.replace(/^Bearer /, '');
     if (!given || given !== this.#kv('appKey')) return Response.json({ error: 'not allowed' }, { status: 401 });
 
@@ -96,6 +130,20 @@ export class Notes extends DurableObject {
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify(this.#everything()));
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (path === '/api/pair' && m === 'POST') {
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, '0');
+      this.#kv('pair', JSON.stringify({ code, expires: Date.now() + 10 * 60e3 }));
+      this.#kv('pairTries', '0');
+      return Response.json({ code, minutes: 10 });
+    }
+
+    if (path === '/api/library' && m === 'GET') {
+      return Response.json({
+        folders: this.sql.exec('SELECT id, name, parent AS parentId FROM folders').toArray(),
+        notes: this.sql.exec('SELECT id, title, folder AS folderId, paper, modified, pages FROM notes WHERE pending = 0').toArray(),
+      });
     }
 
     if (path === '/api/library' && m === 'PUT') {
@@ -118,6 +166,12 @@ export class Notes extends DurableObject {
     }
 
     const page = path.match(/^\/api\/notes\/([\w-]+)\/pages\/(\d+)\/(image|ink)$/);
+    if (page && m === 'GET') {
+      const [, note, n, kind] = page;
+      const row = this.sql.exec(`SELECT ${kind === 'image' ? 'png' : 'ink'} AS b FROM pages WHERE note = ? AND n = ?`, note, +n).toArray()[0];
+      if (!row?.b) return new Response(null, { status: 404 });
+      return new Response(row.b, { headers: { 'Content-Type': kind === 'image' ? 'image/png' : 'application/octet-stream' } });
+    }
     if (page && m === 'PUT') {
       const [, note, n, kind] = page;
       const body = new Uint8Array(await req.arrayBuffer());

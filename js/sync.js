@@ -9,8 +9,11 @@
 
 import { PAGE_H, pageTop, packStrokes, unpackStrokes, renderPageImage, pagesUsed } from './editor.js';
 
-// (A different server can be set for testing: localStorage 'inknotes.server'.)
-const SERVER = localStorage.getItem('inknotes.server') || 'https://inknotes.huggeli123.workers.dev';
+// The app is served by the sync server itself; a copy elsewhere (or a test,
+// with localStorage 'inknotes.server') talks to it across the web.
+export const HOME = 'https://inknotes.huggeli123.workers.dev';
+const SERVER = localStorage.getItem('inknotes.server')
+  || (location.hostname.endsWith('.workers.dev') ? location.origin : HOME);
 const IMAGE_SCALE = 1.25;          // page images 1025 × 1450 pixels
 const CONFIG = 'inknotes.sync', TEXTS = 'inknotes.texts', SENT = 'inknotes.sync.sent';
 
@@ -49,6 +52,48 @@ export class Sync {
     save(CONFIG, this.config);
     this.start();
     return data.mcp;
+  }
+
+  /** A 6-digit code another device can link with (for 10 minutes). */
+  async pairCode() {
+    return (await this.#request('/api/pair', { method: 'POST' })).json();
+  }
+
+  /**
+   * Links this copy of the app to the server with a code from a connected
+   * device, then downloads the notes it doesn't have.
+   */
+  async link(code) {
+    const res = await fetch(`${SERVER}/api/link`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `The server answered ${res.status}.`);
+    this.config = { key: data.key, mcp: data.mcp };
+    await this.restore();          // first: sending the note list before would delete the others
+    save(CONFIG, this.config);
+    this.start();
+  }
+
+  /** Downloads the folders and notes on the server that aren't on this device. */
+  async restore(onProgress) {
+    const lib = await (await this.#request('/api/library')).json();
+    const have = new Set(this.store.notes.map(n => n.id));
+    const missing = lib.notes.filter(n => !have.has(n.id));
+    const drawings = {};
+    for (const [i, n] of missing.entries()) {
+      onProgress?.(i + 1, missing.length);
+      const strokes = [];
+      for (let p = 0; p < (n.pages || 1); p++) {
+        const res = await fetch(`${SERVER}/api/notes/${n.id}/pages/${p}/ink`, { headers: { Authorization: `Bearer ${this.config.key}` } });
+        if (res.ok) strokes.push(...JSON.parse(await gunzip(await res.blob())));
+      }
+      drawings[n.id] = strokes;
+    }
+    const folders = lib.folders.filter(f => !this.store.folder(f.id)).map(f => ({ ...f, expanded: true }));
+    const notes = missing.map(({ id, title, folderId, paper, modified }) => ({ id, title, folderId, paper, created: modified, modified }));
+    await this.store.importBackup({ app: 'InkNotes', folders, notes, drawings });
+    return missing.length;
   }
 
   start() {
@@ -221,6 +266,12 @@ function signature(strokes, texts, paper) {
   for (const t of texts) for (const ch of `${t.id}|${t.y}|${t.text}`) mix(ch.charCodeAt(0));
   for (const ch of paper) mix(ch.charCodeAt(0));
   return `${strokes.length}.${texts.length}.${(h >>> 0).toString(36)}`;
+}
+
+async function gunzip(blob) {
+  const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+  if (head[0] !== 0x1f || head[1] !== 0x8b) return blob.text();   // sent uncompressed
+  return new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text();
 }
 
 async function gzip(text) {

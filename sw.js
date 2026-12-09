@@ -1,7 +1,7 @@
 // Keeps the app working offline. Bump VERSION whenever the app's files change,
 // so Home Screen copies pick up the new version on their next launch,
 // and APP_VERSION in js/app.js to match (it's shown in the sidebar).
-const VERSION = 'inknotes-14';
+const VERSION = 'inknotes-15';
 const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js', 'js/sync.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 

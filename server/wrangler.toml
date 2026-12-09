@@ -3,6 +3,7 @@ name = "inknotes"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 
+
 [[durable_objects.bindings]]
 name = "NOTES"
 class_name = "Notes"
