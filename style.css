@@ -57,6 +57,7 @@ button:disabled { opacity: 0.3; cursor: default; }
 .row .more .icon { width: 18px; height: 18px; }
 .row.root { color: var(--text); margin-top: 6px; }
 .row.root .icon { color: var(--muted); }
+#version { color: var(--muted); font-size: 12px; padding: 6px 18px calc(8px + env(safe-area-inset-bottom)); }
 .hint { color: var(--muted); font-size: 15px; padding: 8px 12px; }
 
 /* ---------- main ---------- */

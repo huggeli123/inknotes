@@ -29,6 +29,10 @@ const icon = (name, cls = '') =>
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const $ = sel => document.querySelector(sel);
 
+// Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
+const APP_VERSION = 7;
+$('#version').textContent = `Version ${APP_VERSION}`;
+
 // ---------- tools ----------
 const TOOLS = [
   { kind: 'pen', title: 'Pen' },
