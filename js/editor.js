@@ -9,7 +9,8 @@ const DESK = '#dbdbdb';
 const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
 const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
-const HOLD_SLOP = 6;         // screen points the Pencil may move during that
+const HOLD_SLOP = 6;
+const TILE = 512;            // tile size in device pixels         // screen points the Pencil may move during that
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
 export const contentHeight = n => GAP + Math.max(n, 1) * (PAGE_H + GAP);
@@ -206,8 +207,14 @@ export class Editor {
     this.onRing = onRing;
     this.onSelection = onSelection;
     this.fingerDraws = fingerDraws;
+    // Paper and finished ink live on tiles (see "tiles" below), which the
+    // screen's compositor slides around when scrolling without redrawing them.
+    this.layer = root.appendChild(document.createElement('div'));
+    this.layer.className = 'tiles';
+    this.tiles = new Map();     // "i,j" → {c: canvas, i, j, ok: drawn and current}
+    this.spare = [];            // tile canvases not in use
+    this.tz = 0;                // the zoom the tiles are drawn at
     const canvas = () => root.appendChild(document.createElement('canvas'));
-    this.base = canvas();   // paper + finished ink
     this.live = canvas();   // the stroke being drawn, eraser circle, lasso, selection
     this.pred = canvas();   // the predicted bit ahead of the Pencil, redrawn every move
     this.touches = new Map();
@@ -268,10 +275,11 @@ export class Editor {
     const ratio = this.viewW ? this.zoom / this.#fit() : 1;
     this.viewW = r.width; this.viewH = r.height;
     this.dpr = window.devicePixelRatio || 1;
-    for (const c of [this.base, this.live, this.pred]) {
+    for (const c of [this.live, this.pred]) {
       c.width = Math.round(r.width * this.dpr);
       c.height = Math.round(r.height * this.dpr);
     }
+    this.tz = 0; // redraw the tiles (the pixel density may have changed)
     this.zoom = ratio * this.#fit();
     this.#clamp();
     this.render();
@@ -312,7 +320,7 @@ export class Editor {
     return Math.max(0, Math.floor((mid - GAP / 2) / (PAGE_H + GAP)));
   }
 
-  /** `scrolled`: only ox/oy changed since the last frame (a pan, not a zoom). */
+  /** `scrolled`: only the view moved or zoomed; the content is unchanged. */
   requestRender(scrolled = false) {
     this.rafFull ||= !scrolled;
     if (this.raf) return;
@@ -323,61 +331,130 @@ export class Editor {
     });
   }
 
+  // ----- tiles -----
+  // The page is drawn in TILE × TILE device-pixel squares, laid out in a layer
+  // that's moved (and, mid-pinch, scaled) with a CSS transform. Scrolling then
+  // costs no drawing at all apart from tiles coming into view, a few per frame.
+
+  /** Everything redrawn now: after the content changed, or a zoom settled. */
   render() {
     if (!this.viewW) return;
-    const ctx = this.base.getContext('2d');
-    this.#transform(ctx);
-    this.#drawScene(ctx, this.#visible());
-    this.shown = { ox: this.ox, oy: this.oy, zoom: this.zoom, w: this.base.width, h: this.base.height };
+    if (this.tz !== this.zoom) this.tz = this.zoom;
+    for (const t of this.tiles.values()) t.ok = false;
+    this.#placeLayer();
+    this.#fillTiles(Infinity);
     if (!this.pen) this.#drawSelection();
   }
 
-  /**
-   * Scrolling: slides what's already drawn and draws only the strip that came
-   * into view, instead of the whole screen every frame.
-   */
+  /** The view moved or zoomed: slide the tiles, draw the ones coming into view. */
   #scrollRender() {
-    const last = this.shown, c = this.base;
-    if (!last || last.zoom !== this.zoom || last.w !== c.width || last.h !== c.height) return this.render();
-    const s = this.dpr * this.zoom;
-    // Whole device pixels, so the slid image stays sharp. Moving the view by
-    // the fraction of a pixel this rounds away is invisible.
-    const dx = Math.round((last.ox - this.ox) * s), dy = Math.round((last.oy - this.oy) * s);
-    this.ox = last.ox - dx / s; this.oy = last.oy - dy / s;
-    if (Math.abs(dx) >= c.width / 2 || Math.abs(dy) >= c.height / 2) return this.render();
-    if (dx || dy) {
-      const ctx = c.getContext('2d');
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = 'copy';
-      ctx.drawImage(c, dx, dy);
-      ctx.restore();
-      const v = this.#visible();
-      if (dx > 0) this.#renderRect({ x: v.x, y: v.y, w: dx / s, h: v.h });
-      if (dx < 0) this.#renderRect({ x: v.x + v.w + dx / s, y: v.y, w: -dx / s, h: v.h });
-      if (dy > 0) this.#renderRect({ x: v.x, y: v.y, w: v.w, h: dy / s });
-      if (dy < 0) this.#renderRect({ x: v.x, y: v.y + v.h + dy / s, w: v.w, h: -dy / s });
+    if (!this.viewW) return;
+    const k = this.zoom / this.tz;
+    // Mid-pinch the tiles are stretched; far enough out it's time to redraw them.
+    if (!this.tz || k < 0.5 || k > 3) return this.render();
+    this.#placeLayer();
+    this.#fillTiles(6);
+    if (this.sel && !this.pen) this.#drawSelection();
+  }
+
+  /** Redraws the tiles at the current zoom (after a pinch). */
+  #sharpen() { if (this.tz !== this.zoom) this.render(); }
+
+  #placeLayer() {
+    const d = this.dpr, k = this.zoom / this.tz;
+    if (k === 1) {
+      // Whole device pixels, so the tiles stay sharp. The view moves by at
+      // most half a pixel to line up, which can't be seen.
+      const s = this.zoom * d;
+      this.ox = Math.round(this.ox * s) / s;
+      this.oy = Math.round(this.oy * s) / s;
     }
-    this.shown = { ...last, ox: this.ox, oy: this.oy };
-    if (!this.pen) this.#drawSelection();
+    const tx = -this.ox * this.zoom, ty = -this.oy * this.zoom;
+    this.layer.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    if (this.tilesPages !== this.pageCount) {
+      // New pages appeared: tiles drawn as blank desk there need redrawing.
+      const from = contentHeight(Math.min(this.tilesPages ?? 0, this.pageCount)) - PAGE_H - GAP;
+      const s = this.tz * d;
+      for (const t of this.tiles.values()) if ((t.j + 1) * TILE / s > from) t.ok = false;
+      this.tilesPages = this.pageCount;
+    }
+  }
+
+  /** Draws missing tiles on screen (and one ring around it), for up to `budget` ms. */
+  #fillTiles(budget) {
+    const s = this.tz * this.dpr, v = this.#visible();
+    const i0 = Math.max(0, Math.floor(v.x * s / TILE) - 1), i1 = Math.floor(Math.min(PAGE_W, v.x + v.w) * s / TILE) + 1;
+    const j0 = Math.max(0, Math.floor(v.y * s / TILE) - 1), j1 = Math.floor((v.y + v.h) * s / TILE) + 1;
+    // Tiles away from the view go back to the spare pile (a few kept; each holds 1 MB).
+    for (const [key, t] of this.tiles) {
+      if (t.i < i0 - 1 || t.i > i1 + 1 || t.j < j0 - 1 || t.j > j1 + 1) {
+        t.c.remove(); this.tiles.delete(key);
+        if (this.spare.length < 12) this.spare.push(t.c); else t.c.width = t.c.height = 0;
+      }
+    }
+    const vi0 = Math.floor(v.x * s / TILE), vi1 = Math.floor((v.x + v.w) * s / TILE);
+    const vj0 = Math.floor(v.y * s / TILE), vj1 = Math.floor((v.y + v.h) * s / TILE);
+    const end = performance.now() + budget, todo = [];
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const t = this.tiles.get(`${i},${j}`);
+        // Tiles on screen are always drawn; the ring around them as time allows.
+        if (!t || !t.ok) todo.push({ i, j, first: i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1 });
+      }
+    }
+    todo.sort((a, b) => b.first - a.first);
+    for (const { i, j, first } of todo) {
+      if (!first && performance.now() > end) break;
+      this.#drawTile(i, j);
+    }
+    if (todo.length && performance.now() > end) this.requestRender(true); // finish next frame
+  }
+
+  #drawTile(i, j) {
+    const key = `${i},${j}`;
+    let t = this.tiles.get(key);
+    if (!t) {
+      const c = this.spare.pop() ?? document.createElement('canvas');
+      c.width = c.height = TILE;
+      const size = TILE / this.dpr;
+      c.style.cssText = `left:${i * size}px;top:${j * size}px;width:${size}px;height:${size}px`;
+      this.layer.appendChild(c);
+      this.tiles.set(key, t = { c, i, j, ok: false });
+    }
+    const s = this.tz * this.dpr;
+    const ctx = t.c.getContext('2d');
+    ctx.setTransform(s, 0, 0, s, -i * TILE, -j * TILE);
+    this.#drawScene(ctx, { x: i * TILE / s, y: j * TILE / s, w: TILE / s, h: TILE / s });
+    t.ok = true;
+  }
+
+  /** Calls draw(ctx) on each drawn tile that overlaps page rect r, set up for page units. */
+  #eachTile(r, draw) {
+    const s = this.tz * this.dpr;
+    for (const t of this.tiles.values()) {
+      if (!t.ok) continue;
+      const x = t.i * TILE / s, y = t.j * TILE / s, w = TILE / s;
+      if (x > r.x + r.w || x + w < r.x || y > r.y + r.h || y + w < r.y) continue;
+      const ctx = t.c.getContext('2d');
+      ctx.save();
+      ctx.setTransform(s, 0, 0, s, -t.i * TILE, -t.j * TILE);
+      draw(ctx);
+      ctx.restore();
+    }
   }
 
   /** Redraws only part of the page (used while erasing). */
   #renderRect(r) {
-    const ctx = this.base.getContext('2d');
-    ctx.save();
-    this.#transform(ctx);
     // Snapped to whole device pixels: a clip edge through the middle of a
     // pixel blends the redraw with the old one there and leaves a faint seam.
-    const s = this.dpr * this.zoom, pad = 2 / this.zoom;
-    const x0 = Math.floor((r.x - pad - this.ox) * s) / s + this.ox;
-    const y0 = Math.floor((r.y - pad - this.oy) * s) / s + this.oy;
-    const x1 = Math.ceil((r.x + r.w + pad - this.ox) * s) / s + this.ox;
-    const y1 = Math.ceil((r.y + r.h + pad - this.oy) * s) / s + this.oy;
+    const s = this.tz * this.dpr, pad = 2 / this.zoom;
+    const x0 = Math.floor((r.x - pad) * s) / s, y0 = Math.floor((r.y - pad) * s) / s;
+    const x1 = Math.ceil((r.x + r.w + pad) * s) / s, y1 = Math.ceil((r.y + r.h + pad) * s) / s;
     const area = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-    ctx.beginPath(); ctx.rect(area.x, area.y, area.w, area.h); ctx.clip();
-    this.#drawScene(ctx, area);
-    ctx.restore();
+    this.#eachTile(area, ctx => {
+      ctx.beginPath(); ctx.rect(area.x, area.y, area.w, area.h); ctx.clip();
+      this.#drawScene(ctx, area);
+    });
   }
 
   #drawScene(ctx, r) {
@@ -581,9 +658,7 @@ export class Editor {
       const s = makeStroke(this.cur.t, this.cur.c, this.cur.w, densify(this.cur.p));
       this.cur = null;
       this.strokes = [...this.strokes, s];
-      const ctx = this.base.getContext('2d');
-      this.#transform(ctx);
-      drawStroke(ctx, s);
+      this.#eachTile({ x: s.b[0], y: s.b[1], w: s.b[2] - s.b[0], h: s.b[3] - s.b[1] }, ctx => drawStroke(ctx, s));
       this.#clearLive();
       this.#commit(pen.before);
     } else if (pen.mode === 'erase') {
@@ -905,13 +980,14 @@ export class Editor {
       this.oy = py - (m.y - r.top) / z;
     }
     this.#clamp();
-    this.requestRender();
+    this.requestRender(true);
   }
 
   #touchUp(e) {
     const tap = this.tap;
     if (tap && this.touches.size === 2) tap.mid = this.#mid();
     this.touches.delete(e.pointerId);
+    if (this.gesture?.type === 'pinch' && this.touches.size < 2) this.#sharpen();
     if (this.touches.size === 1) {
       this.#startPan();          // keep scrolling with the remaining finger
       return;
@@ -979,7 +1055,11 @@ export class Editor {
       this.oy += e.deltaY / this.zoom;
     }
     this.#clamp();
-    this.requestRender(!e.ctrlKey);
+    this.requestRender(true);
+    if (e.ctrlKey) {
+      clearTimeout(this.sharpenTimer);
+      this.sharpenTimer = setTimeout(() => this.#sharpen(), 150);
+    }
   }
 
   // ----- export -----

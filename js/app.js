@@ -30,7 +30,8 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 7;
+const APP_VERSION = 8;
+let updateNow = false;   // "Check for Update" was chosen: reload as soon as it's in
 $('#version').textContent = `Version ${APP_VERSION}`;
 
 // ---------- tools ----------
@@ -307,7 +308,20 @@ $('#newFolder').addEventListener('click', () => newFolder());
 $('#libraryMore').addEventListener('click', e => showMenu(e.currentTarget, [
   { label: 'Back Up All Notes…', action: backup },
   { label: 'Restore from Backup…', action: () => $('#restoreInput').click() },
+  { label: 'Check for Update', action: checkForUpdate },
 ]));
+
+/** Fetches the newest version now; the page reloads into it once it's downloaded. */
+async function checkForUpdate() {
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (!reg) return location.reload();
+  await saveNow(); await store.flushLibrary();
+  await reg.update().catch(() => {});
+  const next = reg.installing || reg.waiting;
+  if (!next) return alert(`InkNotes is up to date (Version ${APP_VERSION}).`);
+  updateNow = true;
+  if (next.state === 'activated') location.reload();
+}
 
 // ---------- notes ----------
 async function openNote(id) {
@@ -591,7 +605,8 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
 })();
 
 if ('serviceWorker' in navigator && window.isSecureContext && location.hostname !== 'localhost') {
-  navigator.serviceWorker.register('sw.js').then(reg => {
+  // updateViaCache 'none': always ask the server for sw.js, never a browser-cached copy.
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
     // Look for a new version whenever the app comes back to the front.
     document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update(); });
   });
@@ -601,7 +616,7 @@ if ('serviceWorker' in navigator && window.isSecureContext && location.hostname 
   let updateReady = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController) return;
-    if (performance.now() < 8000 && !saveTimer && !document.hidden) location.reload();
+    if (updateNow || (performance.now() < 8000 && !saveTimer && !document.hidden)) location.reload();
     else updateReady = true;
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady) location.reload(); });

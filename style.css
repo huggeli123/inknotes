@@ -100,8 +100,9 @@ button:disabled { opacity: 0.3; cursor: default; }
 #toolbar .hint { white-space: nowrap; padding: 0; }
 
 #canvas { flex: 1; position: relative; overflow: hidden; touch-action: none; background: #dbdbdb; }
-#canvas canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-#canvas canvas + canvas { pointer-events: none; }
+#canvas > canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+#canvas .tiles { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; pointer-events: none; }
+#canvas .tiles canvas { position: absolute; display: block; }
 
 #empty {
   position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center;
