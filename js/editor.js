@@ -81,6 +81,9 @@ export function drawStroke(ctx, s) {
     ctx.beginPath();
     ctx.arc(p[0], p[1], s.w * widthFactor[s.t](p[2]) / 2, 0, Math.PI * 2);
     ctx.fill();
+  } else if (s.b) {
+    // Finished strokes never change, so their paths are built once and kept.
+    for (const [w, path] of (s.paths ??= strokePaths(s))) { ctx.lineWidth = w; ctx.stroke(path); }
   } else if (s.t === 'highlighter') {
     ctx.lineWidth = s.w;
     ctx.beginPath();
@@ -91,6 +94,33 @@ export function drawStroke(ctx, s) {
     for (let i = 3; i < p.length; i += 3) drawSegment(ctx, s, i);
   }
   ctx.globalAlpha = 1;
+}
+
+/**
+ * A stroke as a few paths, one per line width, instead of one path per point:
+ * thousands of separate stroke() calls per page were what made scrolling slow.
+ * Widths are rounded to 1/16 of the pen width, too fine to see.
+ */
+function strokePaths(s) {
+  const p = s.p, byWidth = new Map();
+  if (s.t === 'highlighter') {
+    const path = new Path2D();
+    path.moveTo(p[0], p[1]);
+    for (let i = 3; i < p.length; i += 3) path.lineTo(p[i], p[i + 1]);
+    return [[s.w, path]];
+  }
+  const q = s.w / 16;
+  let prev = null;
+  for (let i = 3; i < p.length; i += 3) {
+    const w = Math.max(q, Math.round(s.w * widthFactor[s.t]((p[i - 1] + p[i + 2]) / 2) / q) * q);
+    let path = byWidth.get(w);
+    if (!path) byWidth.set(w, path = new Path2D());
+    // Carry on the same line while the width stays the same.
+    if (w !== prev) path.moveTo(p[i - 3], p[i - 2]);
+    path.lineTo(p[i], p[i + 1]);
+    prev = w;
+  }
+  return [...byWidth];
 }
 
 /** The piece of a pen or pencil stroke ending at point index i (a multiple of 3). */
@@ -263,9 +293,15 @@ export class Editor {
     return Math.max(0, Math.floor((mid - GAP / 2) / (PAGE_H + GAP)));
   }
 
-  requestRender() {
+  /** `scrolled`: only ox/oy changed since the last frame (a pan, not a zoom). */
+  requestRender(scrolled = false) {
+    this.rafFull ||= !scrolled;
     if (this.raf) return;
-    this.raf = requestAnimationFrame(() => { this.raf = 0; this.render(); });
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0;
+      const full = this.rafFull; this.rafFull = false;
+      full ? this.render() : this.#scrollRender();
+    });
   }
 
   render() {
@@ -273,6 +309,37 @@ export class Editor {
     const ctx = this.base.getContext('2d');
     this.#transform(ctx);
     this.#drawScene(ctx, this.#visible());
+    this.shown = { ox: this.ox, oy: this.oy, zoom: this.zoom, w: this.base.width, h: this.base.height };
+    if (!this.pen) this.#drawSelection();
+  }
+
+  /**
+   * Scrolling: slides what's already drawn and draws only the strip that came
+   * into view, instead of the whole screen every frame.
+   */
+  #scrollRender() {
+    const last = this.shown, c = this.base;
+    if (!last || last.zoom !== this.zoom || last.w !== c.width || last.h !== c.height) return this.render();
+    const s = this.dpr * this.zoom;
+    // Whole device pixels, so the slid image stays sharp. Moving the view by
+    // the fraction of a pixel this rounds away is invisible.
+    const dx = Math.round((last.ox - this.ox) * s), dy = Math.round((last.oy - this.oy) * s);
+    this.ox = last.ox - dx / s; this.oy = last.oy - dy / s;
+    if (Math.abs(dx) >= c.width / 2 || Math.abs(dy) >= c.height / 2) return this.render();
+    if (dx || dy) {
+      const ctx = c.getContext('2d');
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'copy';
+      ctx.drawImage(c, dx, dy);
+      ctx.restore();
+      const v = this.#visible();
+      if (dx > 0) this.#renderRect({ x: v.x, y: v.y, w: dx / s, h: v.h });
+      if (dx < 0) this.#renderRect({ x: v.x + v.w + dx / s, y: v.y, w: -dx / s, h: v.h });
+      if (dy > 0) this.#renderRect({ x: v.x, y: v.y, w: v.w, h: dy / s });
+      if (dy < 0) this.#renderRect({ x: v.x, y: v.y + v.h + dy / s, w: v.w, h: -dy / s });
+    }
+    this.shown = { ...last, ox: this.ox, oy: this.oy };
     if (!this.pen) this.#drawSelection();
   }
 
@@ -765,7 +832,7 @@ export class Editor {
       this.oy = py - (m.y - r.top) / z;
     }
     this.#clamp();
-    this.requestRender();
+    this.requestRender(g.type === 'pan');
   }
 
   #touchUp(e) {
@@ -804,7 +871,7 @@ export class Editor {
       const decay = Math.pow(0.995, dt);
       vx *= decay; vy *= decay;
       this.#clamp();
-      this.render();
+      this.#scrollRender();
       if (Math.hypot(vx, vy) > 0.02) this.momentumRaf = requestAnimationFrame(step);
       else this.momentumRaf = 0;
     };
@@ -832,7 +899,7 @@ export class Editor {
       this.oy += e.deltaY / this.zoom;
     }
     this.#clamp();
-    this.requestRender();
+    this.requestRender(!e.ctrlKey);
   }
 
   // ----- export -----
