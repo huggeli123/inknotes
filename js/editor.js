@@ -230,10 +230,29 @@ export class Editor {
     this.undoStack = []; this.redoStack = [];
     this.sel = null; this.onSelection?.(null);
     this.pageCount = pagesWithInk(strokes) + 1;
+    this.#prepare(strokes);
     this.zoom = this.#fit(); this.ox = 0; this.oy = 0;
     this.#clamp();
     this.#clearLive();
     this.render();
+  }
+
+  /**
+   * Builds the strokes' paths a few at a time in the background, so they
+   * aren't built mid-scroll, the first time each one comes into view.
+   */
+  #prepare(strokes) {
+    clearTimeout(this.prepTimer);
+    let i = 0;
+    const chunk = () => {
+      const end = performance.now() + 4;
+      while (i < strokes.length && performance.now() < end) {
+        const s = strokes[i++];
+        if (s.p.length > 3) s.paths ??= strokePaths(s);
+      }
+      if (i < strokes.length) this.prepTimer = setTimeout(chunk, 20);
+    };
+    this.prepTimer = setTimeout(chunk, 50);
   }
 
   setPaper(paper) { this.paper = paper; this.render(); }
@@ -380,7 +399,16 @@ export class Editor {
     }
   }
 
+  /** For drawing on the overlay canvases; they're cleared only once drawn on. */
+  #liveCtx(c = this.live) {
+    this.liveDirty = true;
+    return c.getContext('2d');
+  }
+
+  // Clearing blank overlays every frame made Safari recomposite them too.
   #clearLive() {
+    if (!this.liveDirty) return;
+    this.liveDirty = false;
     for (const c of [this.live, this.pred]) {
       const ctx = c.getContext('2d');
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -457,7 +485,7 @@ export class Editor {
       this.pen.mode = 'ink';
       this.cur = { t: kind, c: this.tool.color, w: this.tool.width, p: [pt.x, pt.y, pt.p] };
       this.#clearLive();
-      const ctx = this.live.getContext('2d');
+      const ctx = this.#liveCtx();
       this.#transform(ctx);
       drawStroke(ctx, this.cur);
     }
@@ -486,7 +514,7 @@ export class Editor {
 
     if (pen.mode === 'ink') {
       const s = this.cur;
-      const ctx = this.live.getContext('2d');
+      const ctx = this.#liveCtx();
       this.#transform(ctx);
       styleFor(ctx, s);
       const minStep = 0.4 / this.zoom;
@@ -501,6 +529,7 @@ export class Editor {
       if (s.t === 'highlighter') {
         // Redrawn whole so overlapping pieces don't darken.
         this.#clearLive();
+        this.liveDirty = true;
         this.#transform(ctx);
         drawStroke(ctx, s);
       }
@@ -524,7 +553,7 @@ export class Editor {
 
   /** Draws where the Pencil is predicted to go, so the line keeps up with the tip. */
   #drawPrediction(e) {
-    const ctx = this.pred.getContext('2d');
+    const ctx = this.#liveCtx(this.pred);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.pred.width, this.pred.height);
     const predicted = e.getPredictedEvents?.();
@@ -647,7 +676,7 @@ export class Editor {
   }
 
   #drawEraser(e) {
-    const ctx = this.live.getContext('2d');
+    const ctx = this.#liveCtx();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.viewW, this.viewH);
     const r = this.tool.eraserMode === 'pixel' ? this.tool.eraserWidth / 2 : 6;
@@ -664,8 +693,8 @@ export class Editor {
 
   #drawLasso() {
     const path = this.pen.path;
-    const ctx = this.live.getContext('2d');
     this.#clearLive();
+    const ctx = this.#liveCtx();
     this.#transform(ctx);
     ctx.beginPath();
     ctx.moveTo(path[0].x, path[0].y);
@@ -716,9 +745,10 @@ export class Editor {
 
   #drawSelection() {
     this.rect ??= this.root.getBoundingClientRect();
-    const ctx = this.live.getContext('2d');
     this.#clearLive();
-    if (!this.sel) { this.onSelection?.(null); return; }
+    if (!this.sel) { if (this.selShown) { this.selShown = false; this.onSelection?.(null); } return; }
+    this.selShown = true;
+    const ctx = this.#liveCtx();
     this.#transform(ctx);
     this.#strokeBox(ctx, this.sel.box, 0, 0);
     this.onSelection?.(this.#selectionScreenRect());
@@ -733,8 +763,8 @@ export class Editor {
   }
 
   #drawMovingSelection(dx, dy) {
-    const ctx = this.live.getContext('2d');
     this.#clearLive();
+    const ctx = this.#liveCtx();
     this.#transform(ctx);
     ctx.save();
     ctx.translate(dx, dy);
@@ -798,7 +828,45 @@ export class Editor {
 
   #startPan() {
     const t = [...this.touches.values()][0];
-    this.gesture = { type: 'pan', x0: t.x, y0: t.y, ox0: this.ox, oy0: this.oy, hist: [{ t: performance.now(), x: t.x, y: t.y }] };
+    const now = performance.now();
+    this.gesture = {
+      type: 'pan', x0: t.x, y0: t.y, ox0: this.ox, oy0: this.oy,
+      hist: [{ t: now, x: t.x, y: t.y }],
+      gap: 8,   // how far behind the finger to draw; see #touchMove
+    };
+    this.#panLoop();
+  }
+
+  /**
+   * Scrolling runs once per screen refresh rather than once per finger sample.
+   * Samples can come at 60 Hz, or bunched up, while the screen runs at 120 Hz:
+   * drawing straight from them moves the page in uneven steps (stutter).
+   * Instead each frame shows where the finger was a moment ago, worked out
+   * between the two samples around that time, so the page moves evenly.
+   */
+  #panLoop() {
+    cancelAnimationFrame(this.panRaf);
+    const step = now => {
+      const g = this.gesture;
+      if (g?.type !== 'pan') { this.panRaf = 0; return; }
+      const h = g.hist, at = now - g.gap;
+      let x = h[h.length - 1].x, y = h[h.length - 1].y;
+      for (let i = h.length - 1; i > 0; i--) {
+        if (h[i - 1].t <= at && at < h[i].t) {
+          const f = (at - h[i - 1].t) / (h[i].t - h[i - 1].t);
+          x = h[i - 1].x + (h[i].x - h[i - 1].x) * f;
+          y = h[i - 1].y + (h[i].y - h[i - 1].y) * f;
+          break;
+        }
+        if (h[i - 1].t > at && i === 1) { x = h[0].x; y = h[0].y; }
+      }
+      this.ox = g.ox0 - (x - g.x0) / this.zoom;
+      this.oy = g.oy0 - (y - g.y0) / this.zoom;
+      this.#clamp();
+      this.#scrollRender();
+      this.panRaf = requestAnimationFrame(step);
+    };
+    this.panRaf = requestAnimationFrame(step);
   }
 
   #startPinch() {
@@ -816,10 +884,15 @@ export class Editor {
     const g = this.gesture;
     if (!g) return;
     if (g.type === 'pan') {
-      this.ox = g.ox0 - (t.x - g.x0) / this.zoom;
-      this.oy = g.oy0 - (t.y - g.y0) / this.zoom;
-      g.hist.push({ t: performance.now(), x: t.x, y: t.y });
+      const now = performance.now(), last = g.hist[g.hist.length - 1];
+      g.hist.push({ t: now, x: t.x, y: t.y });
+      // Trail by the longest recent gap between samples (at most 2 frames at 60 Hz),
+      // so there's nearly always a sample on either side of the moment shown.
+      let gap = 4;
+      for (let i = 1; i < g.hist.length; i++) gap = Math.max(gap, g.hist[i].t - g.hist[i - 1].t);
+      g.gap = Math.min(gap, 34);
       if (g.hist.length > 8) g.hist.shift();
+      return; // drawn by #panLoop
     } else if (this.touches.size === 2) {
       const [a, b] = [...this.touches.values()];
       const m = this.#mid();
@@ -832,7 +905,7 @@ export class Editor {
       this.oy = py - (m.y - r.top) / z;
     }
     this.#clamp();
-    this.requestRender(g.type === 'pan');
+    this.requestRender();
   }
 
   #touchUp(e) {
@@ -851,12 +924,19 @@ export class Editor {
       this.onRing?.(tap.mid.x, tap.mid.y);
       return;
     }
-    if (g?.type === 'pan' && g.hist.length > 1) {
+    if (g?.type === 'pan') {
       const last = g.hist[g.hist.length - 1];
       const first = g.hist.find(h => last.t - h.t < 100) ?? g.hist[0];
       const dt = last.t - first.t;
       if (dt > 0 && performance.now() - last.t < 60) {
+        // Coasts on from where the page is drawn, which trails the finger a little.
         this.#momentum((last.x - first.x) / dt, (last.y - first.y) / dt);
+      } else {
+        // Let go without a flick: catch up with where the finger ended.
+        this.ox = g.ox0 - (last.x - g.x0) / this.zoom;
+        this.oy = g.oy0 - (last.y - g.y0) / this.zoom;
+        this.#clamp();
+        this.requestRender(true);
       }
     }
   }
