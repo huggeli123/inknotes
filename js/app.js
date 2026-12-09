@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 13;
+const APP_VERSION = 14;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -393,18 +393,29 @@ async function checkForUpdate() {
 
 async function restartIntoUpdate(latest) {
   await saveNow(); await store.flushLibrary();
-  const reg = await navigator.serviceWorker?.getRegistration();
-  if (reg) {
-    reg.update().catch(() => {});
-    // Ready once its offline copy is saved and it's in charge (15 s at most).
-    const until = Date.now() + 15000;
-    while (Date.now() < until) {
-      const ready = (await caches.keys()).includes(`inknotes-${latest}`) && !reg.installing && !reg.waiting;
-      if (ready) break;
-      await new Promise(r => setTimeout(r, 300));
+  const label = $('#version');
+  if (navigator.serviceWorker) {
+    try {
+      // Registering the new version's address makes Safari fetch and install
+      // it now, whatever it has cached (a plain update check can be ignored).
+      const reg = await navigator.serviceWorker.register(`sw.js?v=${latest}`, { updateViaCache: 'none' });
+      const until = Date.now() + 20000;
+      while (Date.now() < until) {
+        const ready = (await caches.keys()).includes(`inknotes-${latest}`)
+          && reg.active?.scriptURL.endsWith(`v=${latest}`) && !reg.installing && !reg.waiting;
+        if (ready) return location.reload();
+        label.textContent = `Downloading Version ${latest}… ${Math.ceil((until - Date.now()) / 1000)}`;
+        await new Promise(r => setTimeout(r, 500));
+      }
+    } catch (err) {
+      console.warn('update', err);
     }
+    // Still not in: start afresh from the server (notes are kept; they're not in these caches).
+    label.textContent = 'Reloading from the server…';
+    for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+    for (const k of await caches.keys()) await caches.delete(k);
   }
-  location.reload();
+  location.replace(`./?fresh=${Date.now()}`);
 }
 
 // ---------- notes ----------
@@ -691,7 +702,7 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
 
 if ('serviceWorker' in navigator && window.isSecureContext && location.hostname !== 'localhost') {
   // updateViaCache 'none': always ask the server for sw.js, never a browser-cached copy.
-  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+  navigator.serviceWorker.register(`sw.js?v=${APP_VERSION}`, { updateViaCache: 'none' }).then(reg => {
     // Look for a new version whenever the app comes back to the front.
     document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update(); });
   });
