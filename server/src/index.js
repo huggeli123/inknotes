@@ -398,6 +398,18 @@ pages of handwriting (as images) and typed text you add. Typical use: write ques
 let the user answer by hand, then look at their answers with view_note. Text you add appears in the app at once. \
 Page images refresh a couple of seconds after the user stops writing, while the app is open and online.`;
 
+const FONT_NAMES = ['sans', 'serif', 'mono', 'rounded', 'hand'];
+const STYLE_PROPS = {
+  font: { type: 'string', enum: FONT_NAMES, description: 'sans (default, the system font), serif, mono, rounded, or hand (handwriting style).' },
+  size: { type: 'number', minimum: 8, maximum: 96, description: `Font size in page units (default ${TEXT_SIZE}; ruled lines are ${SPACING} apart).` },
+  color: { type: 'string', description: 'Text colour: a CSS colour name or #hex (default a deep purple, #3a2fb0).' },
+  bold: { type: 'boolean' },
+  italic: { type: 'boolean' },
+  align: { type: 'string', enum: ['left', 'center', 'right'], description: 'Within the text\'s width (default left).' },
+  background: { type: 'string', description: 'Highlight colour behind the text (CSS colour or #hex), e.g. #fff3b0. Default none.' },
+  width: { type: 'number', description: 'Width the text wraps to. Default: to the right edge, less a margin.' },
+};
+
 const TOOLS = [
   {
     name: 'list_notes',
@@ -464,18 +476,6 @@ Pages are ${PAGE_W} units wide and ${PAGE_H} tall, ruled every ${SPACING} units 
 ];
 
 // ----- text style -----
-
-const FONT_NAMES = ['sans', 'serif', 'mono', 'rounded', 'hand'];
-const STYLE_PROPS = {
-  font: { type: 'string', enum: FONT_NAMES, description: 'sans (default, the system font), serif, mono, rounded, or hand (handwriting style).' },
-  size: { type: 'number', minimum: 8, maximum: 96, description: `Font size in page units (default ${TEXT_SIZE}; ruled lines are ${SPACING} apart).` },
-  color: { type: 'string', description: 'Text colour: a CSS colour name or #hex (default a deep purple, #3a2fb0).' },
-  bold: { type: 'boolean' },
-  italic: { type: 'boolean' },
-  align: { type: 'string', enum: ['left', 'center', 'right'], description: 'Within the text\'s width (default left).' },
-  background: { type: 'string', description: 'Highlight colour behind the text (CSS colour or #hex), e.g. #fff3b0. Default none.' },
-  width: { type: 'number', description: 'Width the text wraps to. Default: to the right edge, less a margin.' },
-};
 
 const COLOR = /^(#[0-9a-f]{3,8}|[a-z]{3,20}|rgba?\([\d\s.,%]+\))$/i;
 
