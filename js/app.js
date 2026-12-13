@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 16;
+const APP_VERSION = 17;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -397,7 +397,7 @@ $('#libraryMore').addEventListener('click', e => showMenu(e.currentTarget, [
 
 // How far ahead of the Pencil the ink is guessed. Longer keeps up better with
 // the tip but overshoots more on sharp turns.
-const PREDICTION = [['Off', 0], ['Short', 15], ['Medium', 25], ['Long (default)', 35], ['Longer', 50], ['Longest', 70]];
+const PREDICTION = [['Off', 0], ['Short', 15], ['Medium (default)', 25], ['Long', 35], ['Longer', 50], ['Longest', 70]];
 {
   const saved = localStorage.getItem('inknotes.predictMs');
   if (saved !== null) editor.predictMs = +saved;

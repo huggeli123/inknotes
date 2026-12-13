@@ -4,6 +4,7 @@
 // Coordinates: strokes are stored in page units (a page is 820 × 1160).
 // On screen, a page point (x, y) is at ((x - ox) * zoom, (y - oy) * zoom).
 
+import { predictAhead } from './predict.js';
 import { drawText, textHeight, onMathReady } from './text.js';
 
 export const PAGE_W = 820, PAGE_H = 1160, GAP = 28, SPACING = 32;
@@ -232,7 +233,7 @@ export class Editor {
   viewW = 0; viewH = 0; dpr = 1;
   undoStack = []; redoStack = [];
   sel = null;        // {set: Set of strokes, box: [x0, y0, x1, y1]}
-  predictMs = 35;    // how far ahead (in time) the predicted line reaches; 0 = off
+  predictMs = 25;    // how far ahead (in time) the predicted line reaches; 0 = off
 
   constructor(root, { onChange, onRing, onSelection, fingerDraws = false }) {
     this.root = root;
@@ -640,9 +641,14 @@ export class Editor {
     // Pencil sends up to 240 a second; they're drawn together once per screen
     // refresh (#penFrame), which keeps the work per frame small.
     const events = e.getCoalescedEvents?.();
-    for (const ev of events?.length ? events : [e]) {
-      pen.queue.push({ pt: this.#point(ev), t: ev.timeStamp || e.timeStamp, cx: ev.clientX, cy: ev.clientY });
-    }
+    const list = events?.length ? events : [e];
+    // If the samples all carry the same time, space them out evenly since the last one.
+    const prev = pen.queue.at(-1)?.t ?? pen.hist.at(-1)?.t ?? e.timeStamp - 8;
+    const same = list.length > 1 && list[0].timeStamp === list[list.length - 1].timeStamp;
+    list.forEach((ev, i) => {
+      const t = same ? prev + (e.timeStamp - prev) * (i + 1) / list.length : ev.timeStamp || e.timeStamp;
+      pen.queue.push({ pt: this.#point(ev), t, cx: ev.clientX, cy: ev.clientY });
+    });
     pen.event = e;
     this.penRaf ||= requestAnimationFrame(() => { this.penRaf = 0; this.#penFrame(); });
   }
@@ -655,7 +661,7 @@ export class Editor {
     pen.queue = [];
     for (const q of list) {
       pen.hist.push(q);
-      if (pen.hist.length > 12) pen.hist.shift();
+      if (pen.hist.length > 16) pen.hist.shift();
     }
     const last = list[list.length - 1];
 
@@ -700,8 +706,7 @@ export class Editor {
 
   /**
    * Draws a short guess at where the Pencil is going, so the line keeps up
-   * with the tip (as PencilKit does). Safari usually has no predicted events
-   * to offer, so the guess carries on at the Pencil's recent speed and direction.
+   * with the tip (as PencilKit does). See predict.js for how it's guessed.
    */
   #drawPrediction(pen) {
     const ctx = this.#liveCtx(this.pred);
@@ -714,22 +719,10 @@ export class Editor {
     const s = this.cur;
     if (s.t === 'highlighter' || !this.predictMs) return;
     const n = s.p.length;
+    const ahead = predictAhead(pen.hist.map(q => ({ x: q.pt.x, y: q.pt.y, t: q.t })), this.predictMs, this.zoom);
+    if (!ahead.length) return;
     const p = [s.p[n - 3], s.p[n - 2], s.p[n - 1]];
-    const predicted = pen.event?.getPredictedEvents?.();
-    if (predicted?.length) {
-      for (const ev of predicted) { const pt = this.#point(ev); p.push(pt.x, pt.y, pt.p); }
-    } else {
-      const h = pen.hist, a = h[h.length - 1];
-      const b = [...h].reverse().find(q => a.t - q.t >= 12) ?? h[0];
-      const dt = a.t - b.t;
-      if (!(dt > 0 && dt < 60)) return;
-      let vx = (a.pt.x - b.pt.x) / dt, vy = (a.pt.y - b.pt.y) / dt;
-      // No further than 100 screen points ahead.
-      const ms = this.predictMs, far = Math.hypot(vx, vy) * ms * this.zoom;
-      if (far < 1) return;
-      if (far > 100) { vx *= 100 / far; vy *= 100 / far; }
-      for (const f of [0.5, 1]) p.push(s.p[n - 3] + vx * ms * f, s.p[n - 2] + vy * ms * f, s.p[n - 1]);
-    }
+    for (const [x, y] of ahead) p.push(x, y, s.p[n - 1]);
     this.#transform(ctx);
     drawStroke(ctx, { ...s, p });
     // Remember the area drawn on, to clear just that next time.

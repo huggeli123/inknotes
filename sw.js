@@ -1,11 +1,11 @@
 // Keeps the app working offline. Bump VERSION whenever the app's files change,
 // so Home Screen copies pick up the new version on their next launch,
 // and APP_VERSION in js/app.js to match (it's shown in the sidebar).
-const VERSION = 'inknotes-16';
+const VERSION = 'inknotes-17';
 // Big files that rarely change live in their own cache, kept across app versions.
 const VENDOR = 'inknotes-vendor-1';
 const VENDOR_FILES = ['js/vendor/mathjax-tex-svg-full.js'];
-const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js', 'js/sync.js', 'js/text.js',
+const FILES = ['./', 'index.html', 'style.css', 'js/app.js', 'js/editor.js', 'js/store.js', 'js/pdf.js', 'js/sync.js', 'js/text.js', 'js/predict.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 // Install downloads a fresh copy of every file ('reload' skips GitHub Pages'
