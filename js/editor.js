@@ -53,19 +53,30 @@ function bounds(p, w) {
 
 export function makeStroke(t, c, w, p) { return { t, c, w, p, b: bounds(p, w) }; }
 
-/** Adds points so none are more than `step` apart (so the eraser can cut anywhere). */
-function densify(p, step = 1.5) {
-  const out = [p[0], p[1], p[2]];
-  for (let i = 3; i < p.length; i += 3) {
-    const x0 = out[out.length - 3], y0 = out[out.length - 2], p0 = out[out.length - 1];
-    const dx = p[i] - x0, dy = p[i + 1] - y0, d = Math.hypot(dx, dy);
-    const n = Math.floor(d / step);
-    for (let k = 1; k <= n; k++) {
-      const f = k / (n + 1);
-      out.push(x0 + dx * f, y0 + dy * f, p0 + (p[i + 2] - p0) * f);
-    }
-    out.push(p[i], p[i + 1], p[i + 2]);
+/**
+ * Points on the smooth curve (Catmull-Rom) through the samples, between the
+ * sample at flat index i and the next one, at most `step` apart (the end
+ * point included, the start left out). Neighbours shape the curve.
+ */
+function curveBetween(p, i, step) {
+  const n = p.length, i0 = Math.max(0, i - 3), i3 = Math.min(n - 3, i + 6);
+  const x0 = p[i0], y0 = p[i0 + 1], x1 = p[i], y1 = p[i + 1], x2 = p[i + 3], y2 = p[i + 4], x3 = p[i3], y3 = p[i3 + 1];
+  const m = Math.max(1, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / step));
+  const out = [];
+  for (let k = 1; k <= m; k++) {
+    const t = k / m, t2 = t * t, t3 = t2 * t;
+    out.push(
+      0.5 * (2 * x1 + (x2 - x0) * t + (2 * x0 - 5 * x1 + 4 * x2 - x3) * t2 + (3 * x1 - x0 - 3 * x2 + x3) * t3),
+      0.5 * (2 * y1 + (y2 - y0) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2 + (3 * y1 - y0 - 3 * y2 + y3) * t3),
+      p[i + 2] + (p[i + 5] - p[i + 2]) * t);
   }
+  return out;
+}
+
+/** The samples as a smooth curve, with points close enough for the eraser to cut anywhere. */
+function densify(p, step = 1) {
+  const out = [p[0], p[1], p[2]];
+  for (let i = 0; i + 3 < p.length; i += 3) out.push(...curveBetween(p, i, step));
   return out;
 }
 
@@ -118,27 +129,36 @@ function strokePaths(s) {
     for (let i = 3; i < p.length; i += 3) path.lineTo(p[i], p[i + 1]);
     return [[s.w, path]];
   }
-  const q = s.w / 16;
+  const q = s.w / 16, last = p.length - 3;
   let prev = null;
-  for (let i = 3; i < p.length; i += 3) {
-    const w = Math.max(q, Math.round(s.w * widthFactor[s.t]((p[i - 1] + p[i + 2]) / 2) / q) * q);
+  // Each point's piece runs from the middle of the line before it to the middle
+  // of the line after, curving through the point: no corners, however far you zoom.
+  for (let i = 0; i <= last; i += 3) {
+    const w = Math.max(q, Math.round(s.w * widthFactor[s.t](p[i + 2]) / q) * q);
     let path = byWidth.get(w);
     if (!path) byWidth.set(w, path = new Path2D());
+    const sx = i ? (p[i - 3] + p[i]) / 2 : p[i], sy = i ? (p[i - 2] + p[i + 1]) / 2 : p[i + 1];
     // Carry on the same line while the width stays the same.
-    if (w !== prev) path.moveTo(p[i - 3], p[i - 2]);
-    path.lineTo(p[i], p[i + 1]);
+    if (w !== prev) path.moveTo(sx, sy);
+    if (i === 0) path.lineTo((p[0] + p[3]) / 2, (p[1] + p[4]) / 2);
+    else if (i === last) path.lineTo(p[i], p[i + 1]);
+    else path.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 3]) / 2, (p[i + 1] + p[i + 4]) / 2);
     prev = w;
   }
   return [...byWidth];
 }
 
-/** The piece of a pen or pencil stroke ending at point index i (a multiple of 3). */
-function drawSegment(ctx, s, i) {
+/**
+ * The piece of a pen or pencil stroke ending at point index i (a multiple of 3),
+ * along the same curve the finished stroke will have.
+ */
+function drawSegment(ctx, s, i, step = 0.5) {
   const p = s.p;
   ctx.lineWidth = s.w * widthFactor[s.t]((p[i - 1] + p[i + 2]) / 2);
   ctx.beginPath();
   ctx.moveTo(p[i - 3], p[i - 2]);
-  ctx.lineTo(p[i], p[i + 1]);
+  const c = curveBetween(p, i - 3, step);
+  for (let k = 0; k < c.length; k += 3) ctx.lineTo(c[k], c[k + 1]);
   ctx.stroke();
 }
 
@@ -697,12 +717,15 @@ export class Editor {
       const ctx = this.#liveCtx();
       this.#transform(ctx);
       styleFor(ctx, s);
-      const minStep = 0.4 / this.zoom;
+      const minStep = 0.4 / this.zoom, step = 0.5 / this.zoom;
       for (const { pt } of list) {
         const n = s.p.length;
         if (Math.hypot(pt.x - s.p[n - 3], pt.y - s.p[n - 2]) < minStep) continue;
-        s.p.push(pt.x, pt.y, pt.p);
-        if (s.t !== 'highlighter') drawSegment(ctx, s, s.p.length - 3);
+        // Pressure jitters from sample to sample: smoothed, so the width doesn't wobble.
+        s.p.push(pt.x, pt.y, s.p[n - 1] + (pt.p - s.p[n - 1]) * 0.35);
+        // A piece of curve is known once the point after it is: the newest
+        // piece is drawn each frame with the prediction (#drawPrediction).
+        if (s.t !== 'highlighter' && s.p.length >= 9) drawSegment(ctx, s, s.p.length - 6, step);
       }
       ctx.globalAlpha = 1;
       if (s.t === 'highlighter') {
@@ -744,12 +767,14 @@ export class Editor {
       this.predBox = null;
     }
     const s = this.cur;
-    if (s.t === 'highlighter' || !this.predictMs) return;
     const n = s.p.length;
-    const ahead = predictAhead(pen.hist.map(q => ({ x: q.pt.x, y: q.pt.y, t: q.t })), this.predictMs, this.zoom);
-    if (!ahead.length) return;
-    const p = [s.p[n - 3], s.p[n - 2], s.p[n - 1]];
-    for (const [x, y] of ahead) p.push(x, y, s.p[n - 1]);
+    if (s.t === 'highlighter' || n < 6) return;
+    // The newest piece of curve (it may still bend when the next point comes), then the guess.
+    const p = [s.p[n - 6], s.p[n - 5], s.p[n - 4], ...curveBetween(s.p, n - 6, 0.5 / this.zoom)];
+    if (this.predictMs) {
+      const ahead = predictAhead(pen.hist.map(q => ({ x: q.pt.x, y: q.pt.y, t: q.t })), this.predictMs, this.zoom);
+      for (const [x, y] of ahead) p.push(x, y, s.p[n - 1]);
+    }
     this.#transform(ctx);
     drawStroke(ctx, { ...s, p });
     // Remember the area drawn on, to clear just that next time.
@@ -835,7 +860,7 @@ export class Editor {
     for (let i = 0; i < strokes.length; i++) {
       const s = strokes[i];
       if (s.b[2] < minX || s.b[0] > maxX || s.b[3] < minY || s.b[1] > maxY) { out?.push(s); continue; }
-      const reach = r + s.w * (s.t === 'highlighter' ? 0.5 : 0.3);
+      const reach = r + s.w * (s.t === 'highlighter' ? 0.5 : 0.45);
       const pieces = pixel ? this.#cut(s, a, b, reach) : (this.#hits(s, a, b, reach) ? [] : null);
       if (!pieces) { out?.push(s); continue; }
       out ??= strokes.slice(0, i);
@@ -855,18 +880,43 @@ export class Editor {
     return false;
   }
 
-  /** The parts of a stroke left after erasing along a → b; null if untouched. */
+  /**
+   * The parts of a stroke left after erasing along a → b; null if untouched.
+   * Cut exactly where the line meets the edge of the eraser, not at the
+   * nearest stored point, so the cut follows the eraser at any zoom.
+   */
   #cut(s, a, b, reach) {
     const p = s.p;
+    const inside = (x, y) => distToSegment(x, y, a, b) < reach;
+    if (p.length === 3) return inside(p[0], p[1]) ? [] : null;
+    const d = [];
+    for (let i = 0; i < p.length; i += 3) d.push(distToSegment(p[i], p[i + 1], a, b));
+    if (Math.min(...d) > reach + 10) return null;
+    const at = (i, f) => [p[i] + (p[i + 3] - p[i]) * f, p[i + 1] + (p[i + 4] - p[i + 1]) * f, p[i + 2] + (p[i + 5] - p[i + 2]) * f];
     const runs = [];
-    let run = [], hit = false;
-    for (let i = 0; i < p.length; i += 3) {
-      if (distToSegment(p[i], p[i + 1], a, b) < reach) {
-        hit = true;
-        if (run.length) { runs.push(run); run = []; }
-      } else {
-        run.push(p[i], p[i + 1], p[i + 2]);
+    let wasIn = d[0] < reach, hit = wasIn, run = wasIn ? [] : [p[0], p[1], p[2]];
+    for (let i = 0; i + 3 < p.length; i += 3) {
+      const len = Math.hypot(p[i + 3] - p[i], p[i + 4] - p[i + 1]);
+      // Far from the eraser all along: nothing to cut on this piece.
+      if (!wasIn && Math.min(d[i / 3], d[i / 3 + 1]) > reach + len) { run.push(p[i + 3], p[i + 4], p[i + 5]); continue; }
+      const n = Math.max(1, Math.ceil(len / (reach * 0.4)));
+      let f0 = 0;
+      for (let k = 1; k <= n; k++) {
+        const f1 = k / n, q = at(i, f1), isIn = inside(q[0], q[1]);
+        if (isIn !== wasIn) {
+          let lo = f0, hi = f1;            // lo is on the wasIn side
+          for (let j = 0; j < 16; j++) {
+            const m = (lo + hi) / 2, r = at(i, m);
+            if (inside(r[0], r[1]) === wasIn) lo = m; else hi = m;
+          }
+          const edge = at(i, wasIn ? hi : lo);   // on the outside
+          if (wasIn) run = [...edge];
+          else { run.push(...edge); runs.push(run); run = []; hit = true; }
+          wasIn = isIn;
+        }
+        f0 = f1;
       }
+      if (!wasIn) run.push(p[i + 3], p[i + 4], p[i + 5]);
     }
     if (!hit) return null;
     if (run.length) runs.push(run);
