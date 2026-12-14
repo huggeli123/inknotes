@@ -14,9 +14,9 @@ const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
 const HOLD_SLOP = 6;         // screen points the Pencil may move during that
 // Palm rejection. A touch this wide (CSS px, where Safari reports a size) is a palm.
-const PALM_SIZE = 70;
+const PALM_SIZE = 150;      // fingers that land fast or flat can report 70+
 const AFTER_PEN_MS = 400;    // a touch starting this soon after the Pencil lifts is the hand
-const PAN_SLOP = 10;         // a finger must move this far before the page scrolls
+const PAN_SLOP = 6;          // a finger must move this far before the page scrolls
 const DOUBLE_TAP_MS = 350, DOUBLE_TAP_DIST = 40;
 const PEN_TAP_MS = 200, PEN_DOUBLE_DIST = 14;   // Pencil double tap: short taps this close (screen px)
 const RESTING_MS = 500;      // a touch still down and unmoved this long when another lands is the hand
@@ -1175,7 +1175,6 @@ export class Editor {
       type: 'pan', x0: t.x, y0: t.y, ox0: this.ox, oy0: this.oy,
       hist: [{ t: now, x: t.x, y: t.y }],
       live: this.seq?.moved ?? false,   // false until the finger has moved PAN_SLOP
-      gap: 8,   // how far behind the finger to draw; see #touchMove
     };
     this.#panLoop();
   }
@@ -1193,16 +1192,20 @@ export class Editor {
       const g = this.gesture;
       if (g?.type !== 'pan') { this.panRaf = 0; return; }
       if (!g.live) { this.panRaf = requestAnimationFrame(step); return; }
-      const h = g.hist, at = now - g.gap;
-      let x = h[h.length - 1].x, y = h[h.length - 1].y;
-      for (let i = h.length - 1; i > 0; i--) {
-        if (h[i - 1].t <= at && at < h[i].t) {
-          const f = (at - h[i - 1].t) / (h[i].t - h[i - 1].t);
-          x = h[i - 1].x + (h[i].x - h[i - 1].x) * f;
-          y = h[i - 1].y + (h[i].y - h[i - 1].y) * f;
-          break;
+      // Where the finger is now, not where it was at its last sample: carried on
+      // at its recent speed for up to a frame, so the page keeps up with the
+      // finger and still moves evenly when samples come less often than frames.
+      const h = g.hist, last = h[h.length - 1];
+      let x = last.x, y = last.y;
+      const since = performance.now() - last.t;
+      if (since > 0 && since < 40 && h.length > 1) {
+        const ref = [...h].reverse().find(q => last.t - q.t >= 14) ?? h[0];
+        const dt = last.t - ref.t;
+        if (dt > 0) {
+          const ahead = Math.min(since, 16);
+          x += (last.x - ref.x) / dt * ahead;
+          y += (last.y - ref.y) / dt * ahead;
         }
-        if (h[i - 1].t > at && i === 1) { x = h[0].x; y = h[0].y; }
       }
       this.ox = g.ox0 - (x - g.x0) / this.zoom;
       this.oy = g.oy0 - (y - g.y0) / this.zoom;
@@ -1246,11 +1249,6 @@ export class Editor {
       if (!g.live) return;
       const now = performance.now();
       g.hist.push({ t: now, x: t.x, y: t.y });
-      // Trail by the longest recent gap between samples (at most 2 frames at 60 Hz),
-      // so there's nearly always a sample on either side of the moment shown.
-      let gap = 4;
-      for (let i = 1; i < g.hist.length; i++) gap = Math.max(gap, g.hist[i].t - g.hist[i - 1].t);
-      g.gap = Math.min(gap, 34);
       if (g.hist.length > 8) g.hist.shift();
       return; // drawn by #panLoop
     } else if (this.touches.size === 2) {
