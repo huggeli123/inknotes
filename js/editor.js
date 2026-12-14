@@ -13,6 +13,11 @@ const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
 const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
 const HOLD_SLOP = 6;         // screen points the Pencil may move during that
+// Palm rejection. A touch this wide (CSS px, where Safari reports a size) is a palm.
+const PALM_SIZE = 70;
+const AFTER_PEN_MS = 400;    // a touch starting this soon after the Pencil lifts is the hand
+const PAN_SLOP = 10;         // a finger must move this far before the page scrolls
+const DOUBLE_TAP_MS = 350, DOUBLE_TAP_DIST = 40;
 const TILE = 512;            // tile size in device pixels
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
@@ -252,6 +257,10 @@ export class Editor {
     this.live = canvas();   // the stroke being drawn, eraser circle, lasso, selection
     this.pred = canvas();   // the predicted bit ahead of the Pencil, redrawn every move
     this.touches = new Map();
+    this.palms = new Set();     // touches taken for the hand: ignored until they lift
+    this.seq = null;            // the current run of finger touches (from first down to last up)
+    this.lastTap = null;        // for double tap
+    this.penUpAt = -Infinity;
     this.pen = null;
 
     root.addEventListener('pointerdown', e => this.#down(e));
@@ -581,8 +590,11 @@ export class Editor {
     if (e.pointerType === 'touch' && !this.fingerDraws) return this.#touchDown(e);
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (this.pen) return;
-    // The Pencil wins over any finger gesture (palm rejection).
-    this.touches.clear(); this.gesture = null; this.tap = null;
+    // The Pencil wins over any finger gesture (palm rejection). Fingers still
+    // down now are the hand: whatever they did just before is undone.
+    if (this.seq && this.touches.size && performance.now() - this.seq.t < 1500) this.#restoreView(this.seq);
+    for (const id of this.touches.keys()) this.palms.add(id);
+    this.touches.clear(); this.gesture = null; this.tap = null; this.seq = null;
     this.#stopMomentum();
     this.root.setPointerCapture(e.pointerId);
     const pt = this.#point(e);
@@ -625,9 +637,24 @@ export class Editor {
     if (this.touches.has(e.pointerId)) return this.#touchMove(e);
   }
 
+  #isPalm(e) {
+    return Math.max(e.width || 0, e.height || 0) >= PALM_SIZE;
+  }
+
+  /** Back to where the view was (a palm moved it). */
+  #restoreView(v) {
+    this.#stopMomentum();
+    if (this.ox === v.ox && this.oy === v.oy && this.zoom === v.zoom) return;
+    const zoomed = this.zoom !== v.zoom;
+    this.ox = v.ox; this.oy = v.oy; this.zoom = v.zoom;
+    this.#clamp();
+    if (zoomed) this.render(); else this.requestRender(true);
+  }
+
   #up(e, cancelled = false) {
     if (this.pen && e.pointerId === this.pen.id) return this.#penUp(cancelled);
-    if (this.touches.has(e.pointerId)) return this.#touchUp(e);
+    if (this.touches.has(e.pointerId)) return this.#touchUp(e, cancelled);
+    this.palms.delete(e.pointerId);
   }
 
   #penMove(e) {
@@ -741,6 +768,7 @@ export class Editor {
     if (this.penRaf) { cancelAnimationFrame(this.penRaf); this.penRaf = 0; if (!cancelled) this.#penFrame(); }
     const pen = this.pen;
     this.pen = null;
+    this.penUpAt = performance.now();
     if (pen.cancelled || cancelled) {
       this.moving = false;
       if (this.strokes !== pen.before) { this.strokes = pen.before; }
@@ -980,17 +1008,27 @@ export class Editor {
   // ----- fingers: scroll, zoom, two-finger tap -----
 
   #touchDown(e) {
-    if (this.pen) return; // palm resting while the Pencil draws
+    const now = performance.now();
+    // The hand: while the Pencil draws, just after it lifts, or a wide contact.
+    if (this.pen || now - this.penUpAt < AFTER_PEN_MS || this.#isPalm(e)) {
+      this.palms.add(e.pointerId);
+      return;
+    }
     this.root.setPointerCapture(e.pointerId);
     this.#stopMomentum();
+    if (!this.touches.size) this.seq = { t: now, ox: this.ox, oy: this.oy, zoom: this.zoom, most: 0, moved: false };
     this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
+    this.seq.most = Math.max(this.seq.most, this.touches.size);
     if (this.touches.size === 1) {
       this.#startPan();
     } else if (this.touches.size === 2) {
-      this.tap = { t: performance.now(), moved: false, mid: this.#mid() };
+      this.tap = { t: now, moved: false, mid: this.#mid() };
       this.#startPinch();
     } else {
+      // Three or more contacts: a hand, not a gesture. Put the page back and stop.
       this.tap = null;
+      this.gesture = null;
+      this.#restoreView(this.seq);
     }
   }
 
@@ -1005,6 +1043,7 @@ export class Editor {
     this.gesture = {
       type: 'pan', x0: t.x, y0: t.y, ox0: this.ox, oy0: this.oy,
       hist: [{ t: now, x: t.x, y: t.y }],
+      live: this.seq?.moved ?? false,   // false until the finger has moved PAN_SLOP
       gap: 8,   // how far behind the finger to draw; see #touchMove
     };
     this.#panLoop();
@@ -1022,6 +1061,7 @@ export class Editor {
     const step = now => {
       const g = this.gesture;
       if (g?.type !== 'pan') { this.panRaf = 0; return; }
+      if (!g.live) { this.panRaf = requestAnimationFrame(step); return; }
       const h = g.hist, at = now - g.gap;
       let x = h[h.length - 1].x, y = h[h.length - 1].y;
       for (let i = h.length - 1; i > 0; i--) {
@@ -1052,12 +1092,28 @@ export class Editor {
 
   #touchMove(e) {
     const t = this.touches.get(e.pointerId);
+    if (this.#isPalm(e)) {
+      // It spread out: a palm after all. Undo what it did.
+      this.touches.delete(e.pointerId);
+      this.palms.add(e.pointerId);
+      this.gesture = null; this.tap = null;
+      this.#restoreView(this.seq);
+      if (this.touches.size === 1) this.#startPan();
+      return;
+    }
     t.x = e.clientX; t.y = e.clientY;
+    if (!this.seq.moved && Math.hypot(t.x - t.sx, t.y - t.sy) > PAN_SLOP) {
+      this.seq.moved = true;
+      const g = this.gesture;
+      // Start scrolling from here, so the slop doesn't make the page jump.
+      if (g?.type === 'pan') { g.live = true; g.x0 = t.x; g.y0 = t.y; g.hist = [{ t: performance.now(), x: t.x, y: t.y }]; }
+    }
     if (this.tap && Math.hypot(t.x - t.sx, t.y - t.sy) > 10) this.tap.moved = true;
     const g = this.gesture;
     if (!g) return;
     if (g.type === 'pan') {
-      const now = performance.now(), last = g.hist[g.hist.length - 1];
+      if (!g.live) return;
+      const now = performance.now();
       g.hist.push({ t: now, x: t.x, y: t.y });
       // Trail by the longest recent gap between samples (at most 2 frames at 60 Hz),
       // so there's nearly always a sample on either side of the moment shown.
@@ -1081,8 +1137,8 @@ export class Editor {
     this.requestRender(true);
   }
 
-  #touchUp(e) {
-    const tap = this.tap;
+  #touchUp(e, cancelled = false) {
+    const tap = this.tap, seq = this.seq;
     if (tap && this.touches.size === 2) tap.mid = this.#mid();
     this.touches.delete(e.pointerId);
     if (this.gesture?.type === 'pinch' && this.touches.size < 2) this.#sharpen();
@@ -1094,11 +1150,26 @@ export class Editor {
     const g = this.gesture;
     this.gesture = null;
     this.tap = null;
-    if (tap && !tap.moved && performance.now() - tap.t < 350) {
+    this.seq = null;
+    // iOS cancels touches it decides were a palm: undo what they did, no fling.
+    if (cancelled) { if (seq) this.#restoreView(seq); return; }
+    const now = performance.now();
+    if (tap && !tap.moved && now - tap.t < 350) {
       this.onRing?.(tap.mid.x, tap.mid.y);
       return;
     }
-    if (g?.type === 'pan') {
+    // One finger, quick, not moved: a tap. Two of them close together open the ring.
+    if (seq && seq.most === 1 && !seq.moved && now - seq.t < 300) {
+      const lt = this.lastTap;
+      if (lt && now - lt.t < DOUBLE_TAP_MS && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) < DOUBLE_TAP_DIST) {
+        this.lastTap = null;
+        this.onRing?.(e.clientX, e.clientY);
+      } else {
+        this.lastTap = { t: now, x: e.clientX, y: e.clientY };
+      }
+      return;
+    }
+    if (g?.type === 'pan' && g.live) {
       const last = g.hist[g.hist.length - 1];
       const first = g.hist.find(h => last.t - h.t < 100) ?? g.hist[0];
       const dt = last.t - first.t;
