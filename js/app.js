@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 20;
+const APP_VERSION = 21;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;

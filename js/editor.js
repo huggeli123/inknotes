@@ -19,7 +19,7 @@ const AFTER_PEN_MS = 400;    // a touch starting this soon after the Pencil lift
 const PAN_SLOP = 10;         // a finger must move this far before the page scrolls
 const DOUBLE_TAP_MS = 350, DOUBLE_TAP_DIST = 40;
 const PEN_TAP_MS = 200, PEN_DOUBLE_DIST = 14;   // Pencil double tap: short taps this close (screen px)
-const RESTING_MS = 250;      // a touch still down and unmoved this long when another lands is the hand
+const RESTING_MS = 500;      // a touch still down and unmoved this long when another lands is the hand
 const TILE = 512;            // tile size in device pixels
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
@@ -415,6 +415,7 @@ export class Editor {
   /** Everything redrawn now: after the content changed, or a zoom settled. */
   render() {
     if (!this.viewW) return;
+    this.#dropGhost();
     if (this.tz !== this.zoom) this.tz = this.zoom;
     for (const t of this.tiles.values()) t.ok = false;
     this.#placeLayer();
@@ -426,15 +427,43 @@ export class Editor {
   #scrollRender() {
     if (!this.viewW) return;
     const k = this.zoom / this.tz;
+    if (!this.tz) return this.render();
     // Mid-pinch the tiles are stretched; far enough out it's time to redraw them.
-    if (!this.tz || k < 0.5 || k > 3) return this.render();
+    if (k < 0.5 || k > 3) this.#rebase();
     this.#placeLayer();
     this.#fillTiles(6);
     if (this.sel && !this.pen) this.#drawSelection();
   }
 
   /** Redraws the tiles at the current zoom (after a pinch). */
-  #sharpen() { if (this.tz !== this.zoom) this.render(); }
+  /** After a zoom: redraw the tiles sharp, a few per frame, over the stretched old ones. */
+  #sharpen() { if (this.tz !== this.zoom) { this.#rebase(); this.requestRender(true); } }
+
+  /**
+   * Starts drawing tiles at the current zoom. The old tiles stay behind them,
+   * stretched, until the new ones are all drawn, so nothing has to be drawn all
+   * at once (which held up the pinch) and nothing goes blank meanwhile.
+   */
+  #rebase() {
+    this.#dropGhost();
+    this.ghost = { el: this.layer, tz: this.tz, tiles: this.tiles };
+    this.layer = this.ghost.el.parentNode.insertBefore(document.createElement('div'), this.ghost.el.nextSibling);
+    this.layer.className = 'tiles';
+    this.tiles = new Map();
+    this.tz = this.zoom;
+    this.tilesPages = this.pageCount;
+  }
+
+  #dropGhost() {
+    const g = this.ghost;
+    if (!g) return;
+    this.ghost = null;
+    for (const t of g.tiles.values()) {
+      t.c.remove();
+      if (this.spare.length < 12) this.spare.push(t.c); else t.c.width = t.c.height = 0;
+    }
+    g.el.remove();
+  }
 
   #placeLayer() {
     const d = this.dpr, k = this.zoom / this.tz;
@@ -447,6 +476,7 @@ export class Editor {
     }
     const tx = -this.ox * this.zoom, ty = -this.oy * this.zoom;
     this.layer.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
+    if (this.ghost) this.ghost.el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${this.zoom / this.ghost.tz})`;
     if (this.tilesPages !== this.pageCount) {
       // New pages appeared: tiles drawn as blank desk there need redrawing.
       const from = contentHeight(Math.min(this.tilesPages ?? 0, this.pageCount)) - PAGE_H - GAP;
@@ -474,16 +504,20 @@ export class Editor {
     for (let j = j0; j <= j1; j++) {
       for (let i = i0; i <= i1; i++) {
         const t = this.tiles.get(`${i},${j}`);
-        // Tiles on screen are always drawn; the ring around them as time allows.
-        if (!t || !t.ok) todo.push({ i, j, first: i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1 });
+        // Tiles on screen are always drawn (unless old ones stand in for them);
+        // the ring around them as time allows.
+        if (!t || !t.ok) todo.push({ i, j, first: !this.ghost && i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1, on: i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1 });
       }
     }
-    todo.sort((a, b) => b.first - a.first);
+    todo.sort((a, b) => b.on - a.on);
+    let done = 0;
     for (const { i, j, first } of todo) {
       if (!first && performance.now() > end) break;
       this.#drawTile(i, j);
+      done++;
     }
-    if (todo.length && performance.now() > end) this.requestRender(true); // finish next frame
+    if (done < todo.length) this.requestRender(true); // finish next frame
+    else if (this.ghost && !todo.some(t => t.on && !this.tiles.get(`${t.i},${t.j}`)?.ok)) this.#dropGhost();
   }
 
   #drawTile(i, j) {
@@ -1189,7 +1223,7 @@ export class Editor {
 
   #touchMove(e) {
     const t = this.touches.get(e.pointerId);
-    if (this.#isPalm(e)) {
+    if (this.touches.size === 1 && !this.seq.moved && this.#isPalm(e)) {
       // It spread out: a palm after all. Undo what it did.
       this.touches.delete(e.pointerId);
       this.palms.add(e.pointerId);
@@ -1249,7 +1283,7 @@ export class Editor {
     this.tap = null;
     this.seq = null;
     // iOS cancels touches it decides were a palm: undo what they did, no fling.
-    if (cancelled) { if (seq) this.#restoreView(seq); return; }
+    if (cancelled) { if (seq?.most === 1) this.#restoreView(seq); return; }
     const now = performance.now();
     if (tap && !tap.moved && now - tap.t < 350) {
       this.onRing?.(tap.mid.x, tap.mid.y);
@@ -1266,11 +1300,15 @@ export class Editor {
       }
       return;
     }
+    if (g?.type === 'pan' && g.live && seq?.most > 1) {
+      // The last finger of a pinch lifting: stay where the page is, no fling.
+      return;
+    }
     if (g?.type === 'pan' && g.live) {
       const last = g.hist[g.hist.length - 1];
       const first = g.hist.find(h => last.t - h.t < 100) ?? g.hist[0];
       const dt = last.t - first.t;
-      if (dt > 0 && performance.now() - last.t < 60) {
+      if (dt >= 30 && performance.now() - last.t < 60) {
         // Coasts on from where the page is drawn, which trails the finger a little.
         this.#momentum((last.x - first.x) / dt, (last.y - first.y) / dt);
       } else {
