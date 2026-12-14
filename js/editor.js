@@ -18,6 +18,8 @@ const PALM_SIZE = 70;
 const AFTER_PEN_MS = 400;    // a touch starting this soon after the Pencil lifts is the hand
 const PAN_SLOP = 10;         // a finger must move this far before the page scrolls
 const DOUBLE_TAP_MS = 350, DOUBLE_TAP_DIST = 40;
+const PEN_TAP_MS = 200, PEN_DOUBLE_DIST = 14;   // Pencil double tap: short taps this close (screen px)
+const RESTING_MS = 250;      // a touch still down and unmoved this long when another lands is the hand
 const TILE = 512;            // tile size in device pixels
 
 export const pageTop = i => GAP + i * (PAGE_H + GAP);
@@ -618,7 +620,8 @@ export class Editor {
     this.#stopMomentum();
     this.root.setPointerCapture(e.pointerId);
     const pt = this.#point(e);
-    this.pen = { id: e.pointerId, sx: e.clientX, sy: e.clientY, before: this.strokes, last: pt, cancelled: false, queue: [],
+    this.pen = { id: e.pointerId, sx: e.clientX, sy: e.clientY, t0: performance.now(), undoLen: this.undoStack.length,
+      before: this.strokes, last: pt, cancelled: false, queue: [],
       hist: [{ pt, t: e.timeStamp, cx: e.clientX, cy: e.clientY }] };
     clearTimeout(this.holdTimer);
     this.holdTimer = setTimeout(() => this.#hold(), HOLD_MS);
@@ -794,6 +797,7 @@ export class Editor {
     const pen = this.pen;
     this.pen = null;
     this.penUpAt = performance.now();
+    if (!pen.cancelled && !cancelled && this.#penDoubleTap(pen)) return;
     if (pen.cancelled || cancelled) {
       this.moving = false;
       if (this.strokes !== pen.before) { this.strokes = pen.before; }
@@ -832,6 +836,32 @@ export class Editor {
       this.#clearLive();
       this.render();
     }
+  }
+
+  /**
+   * Two quick taps of the Pencil tip in one spot open the action ring, and
+   * whatever the taps did (two dots) is taken back. True if it was the second tap.
+   */
+  #penDoubleTap(pen) {
+    const now = performance.now(), last = pen.hist[pen.hist.length - 1];
+    const still = Math.hypot(last.cx - pen.sx, last.cy - pen.sy) <= HOLD_SLOP;
+    if (!still || now - pen.t0 > PEN_TAP_MS || pen.mode === 'move') { this.penTap = null; return false; }
+    const first = this.penTap;
+    if (!first || now - first.t > DOUBLE_TAP_MS || Math.hypot(pen.sx - first.x, pen.sy - first.y) > PEN_DOUBLE_DIST) {
+      this.penTap = { t: now, x: pen.sx, y: pen.sy, before: pen.before, undoLen: pen.undoLen };
+      return false;
+    }
+    this.penTap = null;
+    const changed = this.strokes !== first.before;
+    this.strokes = first.before;
+    this.undoStack.length = Math.min(this.undoStack.length, first.undoLen);
+    this.cur = null;
+    this.#clearLive();
+    if (pen.mode === 'lasso') this.clearSelection();
+    this.render();
+    if (changed) this.onChange?.();
+    this.onRing?.(pen.sx, pen.sy);
+    return true;
   }
 
   /** Pencil held still: undo whatever this touch did and open the action ring. */
@@ -1066,19 +1096,36 @@ export class Editor {
     }
     this.root.setPointerCapture(e.pointerId);
     this.#stopMomentum();
+    // A touch that has been resting without moving when another one lands is
+    // the hand (fingers of a gesture land together): leave it out from now on.
+    for (const [id, t] of this.touches) {
+      if (now - t.at > RESTING_MS && Math.hypot(t.x - t.sx, t.y - t.sy) <= PAN_SLOP) {
+        this.touches.delete(id);
+        this.palms.add(id);
+      }
+    }
     if (!this.touches.size) this.seq = { t: now, ox: this.ox, oy: this.oy, zoom: this.zoom, most: 0, moved: false };
-    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
+    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, at: now });
+    if (this.touches.size > 2) {
+      const list = [...this.touches];
+      if (now - list[0][1].at < 150) {
+        // Three or more contacts at once: a hand, not a gesture. Put the page back and stop.
+        for (const [id] of list) this.palms.add(id);
+        this.touches.clear();
+        this.tap = null; this.gesture = null;
+        this.#restoreView(this.seq);
+        this.seq = null;
+        return;
+      }
+      // Otherwise the newest two make the gesture; the older ones are the hand.
+      for (const [id] of list.slice(0, -2)) { this.touches.delete(id); this.palms.add(id); }
+    }
     this.seq.most = Math.max(this.seq.most, this.touches.size);
     if (this.touches.size === 1) {
       this.#startPan();
-    } else if (this.touches.size === 2) {
+    } else {
       this.tap = { t: now, moved: false, mid: this.#mid() };
       this.#startPinch();
-    } else {
-      // Three or more contacts: a hand, not a gesture. Put the page back and stop.
-      this.tap = null;
-      this.gesture = null;
-      this.#restoreView(this.seq);
     }
   }
 
