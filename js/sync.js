@@ -2,12 +2,19 @@
 // Claude sessions can see them through the server's MCP connector, and brings
 // back the text Claude writes into notes, live.
 //
-// What goes up, a moment after each change: the folder and note list, an image
-// of each page that changed (what Claude looks at), and that page's ink (a
-// backup). What comes down, over a WebSocket: Claude's text, and notes Claude
-// creates. Uploads wait while offline and go when the connection is back.
+// What goes up, a moment after each change: what changed in the folder and note
+// list, an image of each page that changed (what Claude looks at), and that
+// page's ink (a backup). What comes down, over a WebSocket: Claude's text, and
+// notes Claude creates. Uploads wait while offline and go when the connection is back.
+//
+// Several devices can share a server, and none of them has to have all the
+// notes. So only changes made here are sent, and a note is deleted there only
+// because it was deleted here, never because it's missing from this device's
+// list. Where two devices changed the same page, the later change counts.
 
-import { PAGE_H, pageTop, packStrokes, unpackStrokes, renderPageImage, pagesUsed } from './editor.js';
+import { renderPageTexts, pagesUsed } from './editor.js';
+import { PAGE_H, pageTop, pageOf, unpackStrokes } from './ink.js';
+import { pageFiles } from './page-files.js';
 import { ensureMath, textHeight } from './text.js';
 
 // The app is served by the sync server itself; a copy elsewhere (or a test,
@@ -16,7 +23,7 @@ export const HOME = 'https://inknotes.huggeli123.workers.dev';
 const SERVER = localStorage.getItem('inknotes.server')
   || (location.hostname.endsWith('.workers.dev') ? location.origin : HOME);
 const IMAGE_SCALE = 1.25;          // page images 1025 × 1450 pixels
-const CONFIG = 'inknotes.sync', TEXTS = 'inknotes.texts', SENT = 'inknotes.sync.sent';
+const CONFIG = 'inknotes.sync', TEXTS = 'inknotes.texts', SENT = 'inknotes.sync.sent', LIST = 'inknotes.sync.list';
 
 export class Sync {
   /**
@@ -28,7 +35,10 @@ export class Sync {
     Object.assign(this, { store, strokesOf, onTexts, onCreated, onStatus });
     this.config = load(CONFIG, null);                 // {key, mcp}
     this.texts = new Map(Object.entries(load(TEXTS, {})));
-    this.sent = load(SENT, {});                       // noteId → {pages, sigs: {page: signature}}
+    this.sent = load(SENT, {});                       // noteId → {pages, sigs: {page: signature}, h, state}
+    // The notes and folders as the server last got them from here, and the ids
+    // of ones deleted here that it hasn't been told about yet.
+    this.list = load(LIST, { notes: {}, folders: {}, gone: { notes: [], folders: [] } });
     this.dirtyLibrary = false;
     this.dirtyNotes = new Set();
     this.timers = new Map();
@@ -70,8 +80,7 @@ export class Sync {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `The server answered ${res.status}.`);
-    // Syncing stays off (no mcp) until every note is here: sending this device's
-    // shorter list before that, or after a failed download, would delete the others.
+    // Syncing stays off (no mcp) until every note is here, so that none goes back half downloaded.
     const before = this.config;
     this.config = { key: data.key };
     try { await this.restore(); } catch (err) { this.config = before; throw err; }
@@ -98,9 +107,20 @@ export class Sync {
       }
       drawings[n.id] = strokes;
     }
-    const folders = lib.folders.filter(f => !this.store.folder(f.id)).map(f => ({ ...f, expanded: true }));
+    const newFolders = lib.folders.filter(f => !this.store.folder(f.id));
+    const folders = newFolders.map(f => ({ ...f, expanded: true }));
     const notes = missing.map(({ id, title, folderId, paper, modified }) => ({ id, title, folderId, paper, created: modified, modified }));
     await this.store.importBackup({ app: 'InkNotes', folders, notes, drawings });
+    // The server has all of this: sending it back could only undo what the other device does meanwhile.
+    for (const { id, name, parentId } of newFolders) this.list.folders[id] = { name, parentId };
+    for (const { id, title, folderId, paper, modified, pages } of missing) {
+      this.list.notes[id] = { title, folderId, paper, modified, pages };
+      const note = this.store.note(id);
+      const sigs = this.#pages(note, unpackStrokes(drawings[id])).map(page => page.sig);
+      this.sent[id] = { pages, sigs: { ...sigs }, state: this.#stateOf(note) };
+    }
+    save(LIST, this.list);
+    save(SENT, this.sent);
     return missing.length;
   }
 
@@ -122,6 +142,15 @@ export class Sync {
     if (!this.on) return;
     this.dirtyLibrary = true;
     this.#later('library', 1000);
+  }
+
+  /** A note or folder ('notes' or 'folders') was deleted here: the server is to delete it too. */
+  deleted(kind, id) {
+    if (!this.on) return;
+    delete this.list[kind][id];
+    this.list.gone[kind].push(id);
+    save(LIST, this.list);   // now: the app may be closed before the server hears of it
+    if (kind === 'notes') { delete this.sent[id]; save(SENT, this.sent); }
   }
 
   noteChanged(id) {
@@ -181,27 +210,64 @@ export class Sync {
     return res;
   }
 
+  /** Tells the server what changed in the folder and note list since it last heard from here. */
   async #sendLibrary() {
-    // The server drops the pages of deleted notes, so if one comes back (from a backup) it has to go up again.
-    for (const id of Object.keys(this.sent)) if (!this.store.note(id)) delete this.sent[id];
+    const { store, list } = this;
+    // Only the fields that changed: a title another device gave the note meanwhile stays.
+    const changes = (kind, id, fields) => {
+      const changed = Object.entries(fields).filter(([k, v]) => v !== undefined && list[kind][id]?.[k] !== v);
+      return changed.length ? [{ id, ...Object.fromEntries(changed) }] : [];
+    };
+    const body = {
+      // (A field left undefined would look like one that didn't change.)
+      folders: store.folders.flatMap(f => changes('folders', f.id, { name: f.name ?? '', parentId: f.parentId ?? null })),
+      notes: store.notes.flatMap(({ id, title, folderId, paper, modified }) =>
+        changes('notes', id, { title: title ?? '', folderId: folderId ?? null, paper: paper ?? 'lined', modified, pages: this.sent[id]?.pages })
+          .map(change => ({ ...change, modified }))),   // always there: it tells which of two devices changed a note last
+      gone: { notes: [...list.gone.notes], folders: [...list.gone.folders] },
+    };
+    if (!body.folders.length && !body.notes.length && !body.gone.notes.length && !body.gone.folders.length) return;
+    const res = await this.#request('/api/changes', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const { need } = await res.json();
+    for (const kind of ['folders', 'notes']) {
+      const here = new Set(store[kind].map(x => x.id));
+      list.gone[kind] = list.gone[kind].filter(id => !body.gone[kind].includes(id));
+      for (const { id, ...fields } of body[kind]) if (here.has(id)) list[kind][id] = { ...list[kind][id], ...fields };
+      // It doesn't have these, or not all of them (another device deleted them): send them again, whole.
+      for (const id of need[kind]) {
+        delete list[kind][id];
+        this.dirtyLibrary = true;
+        if (kind === 'notes') { delete this.sent[id]; this.dirtyNotes.add(id); }
+      }
+    }
+    save(LIST, list);
     save(SENT, this.sent);
-    const body = JSON.stringify({
-      folders: this.store.folders.map(({ id, name, parentId }) => ({ id, name, parentId })),
-      notes: this.store.notes.map(({ id, title, folderId, paper, modified }) => ({
-        id, title, folderId, paper, modified, pages: this.sent[id]?.pages,
-      })),
-    });
-    if (body === this.sentLibrary) return;   // e.g. only a folder opened or closed
-    await this.#request('/api/library', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body });
-    this.sentLibrary = body;
   }
 
   /** Changes whenever a note's ink, text or paper does: tells at launch, without reading the ink, if it was sent. */
   #stateOf(note) { return `${note.modified}.${signature([], this.textsFor(note.id), note.paper)}`; }
 
-  /** Sends part of a page. One the server finds too big is left out: trying it again won't help. */
+  /**
+   * Sends part of a page. Left out if the server finds it too big (413), or has
+   * the note from a later change on another device (409): trying again won't help.
+   */
   async #sendPage(path, init) {
-    await this.#request(path, { method: 'PUT', ...init }).catch(err => { if (err.status !== 413) throw err; console.warn('sync', err); });
+    await this.#request(path, { method: 'PUT', ...init }).catch(err => {
+      if (err.status !== 413 && err.status !== 409) throw err;
+      console.warn('sync', err);
+    });
+  }
+
+  /** A note's pages: [{index, onPage: the strokes on it, own: which of those to back up with it, textsOnPage, sig}]. */
+  #pages(note, strokes) {
+    const texts = this.textsFor(note.id), count = pagesUsed(strokes, texts);
+    return Array.from({ length: count }, (_, index) => {
+      const top = pageTop(index), bottom = top + PAGE_H;
+      const isOwn = s => Math.min(pageOf(s), count - 1) === index;   // (a dot just below the last page goes with it)
+      const onPage = strokes.filter(s => (s.b[3] >= top && s.b[1] <= bottom) || isOwn(s));
+      const textsOnPage = texts.filter(t => t.page === index);
+      return { index, onPage, own: onPage.map(isOwn), textsOnPage, sig: signature(onPage, textsOnPage, note.paper) };
+    });
   }
 
   /** Sends the pages of a note that changed since they were last sent. */
@@ -209,30 +275,25 @@ export class Sync {
     const note = this.store.note(id);
     if (!note) return;
     const state = this.#stateOf(note);   // before reading the ink, so a change after that counts as not sent
-    const strokes = this.strokesOf(id) ?? unpackStrokes(await this.store.loadDrawing(id));
+    const strokes = this.strokesOf(id) ?? await this.store.loadDrawing(id);
     const texts = this.textsFor(id);
     await ensureMath(texts);   // LaTeX must be ready before the page is drawn
-    const pages = pagesUsed(strokes, texts);
+    const pages = this.#pages(note, strokes);
     const sent = this.sent[id] ??= { pages: 0, sigs: {} };
-    for (let n = 0; n < pages; n++) {
-      const top = pageTop(n), bottom = top + PAGE_H;
-      const onPage = strokes.filter(s => s.b[3] >= top && s.b[1] <= bottom);
-      const textsOnPage = texts.filter(t => t.page === n);
-      const sig = signature(onPage, textsOnPage, note.paper);
-      if (sent.sigs[n] === sig) continue;
-      const canvas = renderPageImage(strokes, texts, note.paper, n, IMAGE_SCALE);
-      const png = await new Promise(r => canvas.toBlob(r, 'image/png'));
-      canvas.width = canvas.height = 0;   // frees its memory now, not whenever Safari gets to it
-      const lowest = onPage.reduce((y, s) => Math.max(y, Math.min(s.b[3], bottom) - top), 0);
-      await this.#sendPage(`/api/notes/${id}/pages/${n}/image`, { headers: { 'X-Bottom': String(Math.round(lowest)) }, body: png });
-      // The ink starting on this page, as a backup.
-      const ink = await gzip(JSON.stringify(packStrokes(onPage.filter(s => s.p[1] >= top - 28 && s.p[1] < bottom))));
-      await this.#sendPage(`/api/notes/${id}/pages/${n}/ink`, { body: ink });
-      sent.sigs[n] = sig;
+    const modified = { 'X-Modified': String(note.modified) };
+    for (const { index, onPage, own, textsOnPage, sig } of pages) {
+      if (sent.sigs[index] === sig) continue;
+      const layer = textsOnPage.length ? renderPageTexts(textsOnPage, index, IMAGE_SCALE) : null;
+      const { png, ink } = await pageFiles({ strokes: onPage, own, paper: note.paper, index, scale: IMAGE_SCALE, texts: layer });
+      if (layer) layer.width = layer.height = 0;   // frees its memory now, not whenever Safari gets to it
+      const lowest = onPage.reduce((y, s) => Math.max(y, Math.min(s.b[3] - pageTop(index), PAGE_H)), 0);
+      await this.#sendPage(`/api/notes/${id}/pages/${index}/image`, { headers: { ...modified, 'X-Bottom': String(Math.round(lowest)) }, body: png });
+      await this.#sendPage(`/api/notes/${id}/pages/${index}/ink`, { headers: modified, body: ink });
+      sent.sigs[index] = sig;
       save(SENT, this.sent);
     }
-    for (const n of Object.keys(sent.sigs)) if (+n >= pages) delete sent.sigs[n];
-    if (sent.pages !== pages) { sent.pages = pages; this.dirtyLibrary = true; }
+    for (const n of Object.keys(sent.sigs)) if (+n >= pages.length) delete sent.sigs[n];
+    if (sent.pages !== pages.length) { sent.pages = pages.length; this.dirtyLibrary = true; }
     // Tell the server how tall each text really is, so Claude places the next one below it.
     const heights = {};
     const known = sent.h ??= {};
@@ -320,9 +381,4 @@ async function gunzip(blob) {
   const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
   if (head[0] !== 0x1f || head[1] !== 0x8b) return blob.text();   // sent uncompressed
   return new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text();
-}
-
-async function gzip(text) {
-  if (!window.CompressionStream) return new Blob([text]);
-  return new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
 }

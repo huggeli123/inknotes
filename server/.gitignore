@@ -1,3 +1,4 @@
 node_modules/
 .wrangler/
 src/app-files.js
+src/app/

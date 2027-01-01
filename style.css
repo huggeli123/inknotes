@@ -107,6 +107,13 @@ button:disabled { opacity: 0.3; cursor: default; }
 #canvas .tiles { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; pointer-events: none; }
 #canvas .tiles canvas { position: absolute; display: block; }
 
+/* Over the page, not above it: it mustn't push the page down mid-word, or get in the Pencil's way. */
+#warning {
+  position: absolute; z-index: 3; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 12px;
+  background: #d92626; color: #fff; font-size: 15px; font-weight: 600; pointer-events: none;
+}
+
 #empty {
   position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center;
   color: var(--muted); font-size: 19px; background: #fff; text-align: center; padding: 20px;

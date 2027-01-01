@@ -6,10 +6,12 @@
 
 import { predictAhead } from './predict.js';
 import { drawText, textHeight, layoutText, onMathReady } from './text.js';
+import {
+  PAGE_W, PAGE_H, GAP, HIGHLIGHT_ALPHA, pageTop, contentHeight, pagesWithInk, makeStroke, finishStroke, curveBetween,
+  styleFor, drawStroke, strokePaths, drawSegment, drawPage, paintPage, overlaps,
+} from './ink.js';
 
-export const PAGE_W = 820, PAGE_H = 1160, GAP = 28, SPACING = 32;
 const DESK = '#dbdbdb';
-const LINE = '#9ebfe6', MARGIN = '#ed8c8c', GRID = '#d1d1d1', DOT = '#9e9e9e';
 const MAX_ZOOM = 5;          // × the zoom that fits the page to the width
 const HOLD_MS = 500;         // Pencil held still this long opens the action ring
 const HOLD_SLOP = 6;         // screen points the Pencil may move during that
@@ -18,190 +20,12 @@ const PALM_SIZE = 150;      // fingers that land fast or flat can report 70+
 const AFTER_PEN_MS = 400;    // a touch starting this soon after the Pencil lifts is the hand
 const PAN_SLOP = 6;          // a finger must move this far before the page scrolls
 const DOUBLE_TAP_MS = 350, DOUBLE_TAP_DIST = 40;
-const PEN_TAP_MS = 200, PEN_DOUBLE_DIST = 14;   // Pencil double tap: short taps this close (screen px)
+// Pencil double tap: two short taps this close (screen px). The dots of ü, or a
+// colon, are further apart than that. Straight after writing, dots are likelier
+// than a double tap, so the taps have to be closer still.
+const PEN_TAP_MS = 200, PEN_DOUBLE_DIST = 7, PEN_DOUBLE_DIST_WRITING = 4, WRITING_MS = 600;
 const RESTING_MS = 500;      // a touch still down and unmoved this long when another lands is the hand
 const TILE = 512;            // tile size in device pixels
-
-export const pageTop = i => GAP + i * (PAGE_H + GAP);
-export const contentHeight = n => GAP + Math.max(n, 1) * (PAGE_H + GAP);
-
-export function pagesWithInk(strokes) {
-  let maxY = -Infinity;
-  for (const s of strokes) maxY = Math.max(maxY, s.b[3]);
-  if (maxY === -Infinity) return 1;
-  return Math.max(1, Math.floor((maxY - GAP) / (PAGE_H + GAP)) + 1);
-}
-
-// ---------- strokes ----------
-// {t: 'pen'|'pencil'|'highlighter', c: '#rrggbb', w: width, p: [x, y, pressure, ...], b: [minX, minY, maxX, maxY]}
-
-const widthFactor = {
-  pen: p => 0.35 + 0.95 * p,
-  pencil: p => 0.55 + 0.6 * p,
-  highlighter: () => 1,
-};
-
-function bounds(p, w) {
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let i = 0; i < p.length; i += 3) {
-    if (p[i] < x0) x0 = p[i];
-    if (p[i] > x1) x1 = p[i];
-    if (p[i + 1] < y0) y0 = p[i + 1];
-    if (p[i + 1] > y1) y1 = p[i + 1];
-  }
-  const pad = w; // widest a stroke gets is ~1.3 × w, so half of that, rounded up
-  return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
-}
-
-/**
- * A finished stroke. Its numbers are rounded here, once, to what storage keeps:
- * saving then needs no work per point, and a page looks the same to sync.js
- * before and after it's loaded again (or it would be uploaded a second time).
- * The copy matters for loaded strokes too: arrays straight from storage are
- * three times slower to save again than ones made here.
- */
-export function makeStroke(t, c, w, points) {
-  const p = points.map(v => Math.round(v * 100) / 100);
-  return { t, c, w, p, b: bounds(p, w) };
-}
-
-/**
- * Points on the smooth curve (Catmull-Rom) through the samples, between the
- * sample at flat index i and the next one, at most `step` apart (the end
- * point included, the start left out). Neighbours shape the curve.
- */
-function curveBetween(p, i, step) {
-  const n = p.length, i0 = Math.max(0, i - 3), i3 = Math.min(n - 3, i + 6);
-  const x0 = p[i0], y0 = p[i0 + 1], x1 = p[i], y1 = p[i + 1], x2 = p[i + 3], y2 = p[i + 4], x3 = p[i3], y3 = p[i3 + 1];
-  const m = Math.max(1, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / step));
-  const out = [];
-  for (let k = 1; k <= m; k++) {
-    const t = k / m, t2 = t * t, t3 = t2 * t;
-    out.push(
-      0.5 * (2 * x1 + (x2 - x0) * t + (2 * x0 - 5 * x1 + 4 * x2 - x3) * t2 + (3 * x1 - x0 - 3 * x2 + x3) * t3),
-      0.5 * (2 * y1 + (y2 - y0) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2 + (3 * y1 - y0 - 3 * y2 + y3) * t3),
-      p[i + 2] + (p[i + 5] - p[i + 2]) * t);
-  }
-  return out;
-}
-
-/** The samples as a smooth curve, with points close enough for the eraser to cut anywhere. */
-function densify(p, step = 1) {
-  const out = [p[0], p[1], p[2]];
-  for (let i = 0; i + 3 < p.length; i += 3) out.push(...curveBetween(p, i, step));
-  return out;
-}
-
-function pencilColor(c) {
-  // Pencil: a slightly lighter, graphite-like version of the colour.
-  const n = parseInt(c.slice(1), 16);
-  const mix = v => Math.round(v + (255 - v) * 0.22);
-  return `rgb(${mix(n >> 16)},${mix((n >> 8) & 255)},${mix(n & 255)})`;
-}
-
-function styleFor(ctx, s) {
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = ctx.fillStyle = s.t === 'pencil' ? pencilColor(s.c) : s.c;
-  ctx.globalAlpha = s.t === 'highlighter' ? 0.35 : 1;
-}
-
-export function drawStroke(ctx, s) {
-  const p = s.p;
-  styleFor(ctx, s);
-  if (p.length === 3) {
-    ctx.beginPath();
-    ctx.arc(p[0], p[1], s.w * widthFactor[s.t](p[2]) / 2, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (s.b) {
-    // Finished strokes never change, so their paths are built once and kept.
-    for (const [w, path] of (s.paths ??= strokePaths(s))) { ctx.lineWidth = w; ctx.stroke(path); }
-  } else if (s.t === 'highlighter') {
-    ctx.lineWidth = s.w;
-    ctx.beginPath();
-    ctx.moveTo(p[0], p[1]);
-    for (let i = 3; i < p.length; i += 3) ctx.lineTo(p[i], p[i + 1]);
-    ctx.stroke();
-  } else {
-    for (let i = 3; i < p.length; i += 3) drawSegment(ctx, s, i);
-  }
-  ctx.globalAlpha = 1;
-}
-
-/**
- * A stroke as a few paths, one per line width, instead of one path per point:
- * thousands of separate stroke() calls per page were what made scrolling slow.
- * Widths are rounded to 1/16 of the pen width, too fine to see.
- */
-function strokePaths(s) {
-  const p = s.p, byWidth = new Map();
-  if (s.t === 'highlighter') {
-    const path = new Path2D();
-    path.moveTo(p[0], p[1]);
-    for (let i = 3; i < p.length; i += 3) path.lineTo(p[i], p[i + 1]);
-    return [[s.w, path]];
-  }
-  const q = s.w / 16, last = p.length - 3;
-  let prev = null;
-  // Each point's piece runs from the middle of the line before it to the middle
-  // of the line after, curving through the point: no corners, however far you zoom.
-  for (let i = 0; i <= last; i += 3) {
-    const w = Math.max(q, Math.round(s.w * widthFactor[s.t](p[i + 2]) / q) * q);
-    let path = byWidth.get(w);
-    if (!path) byWidth.set(w, path = new Path2D());
-    const sx = i ? (p[i - 3] + p[i]) / 2 : p[i], sy = i ? (p[i - 2] + p[i + 1]) / 2 : p[i + 1];
-    // Carry on the same line while the width stays the same.
-    if (w !== prev) path.moveTo(sx, sy);
-    if (i === 0) path.lineTo((p[0] + p[3]) / 2, (p[1] + p[4]) / 2);
-    else if (i === last) path.lineTo(p[i], p[i + 1]);
-    else path.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 3]) / 2, (p[i + 1] + p[i + 4]) / 2);
-    prev = w;
-  }
-  return [...byWidth];
-}
-
-/**
- * The piece of a pen or pencil stroke ending at point index i (a multiple of 3),
- * along the same curve the finished stroke will have.
- */
-function drawSegment(ctx, s, i, step = 0.5) {
-  const p = s.p;
-  ctx.lineWidth = s.w * widthFactor[s.t]((p[i - 1] + p[i + 2]) / 2);
-  ctx.beginPath();
-  ctx.moveTo(p[i - 3], p[i - 2]);
-  const c = curveBetween(p, i - 3, step);
-  for (let k = 0; k < c.length; k += 3) ctx.lineTo(c[k], c[k + 1]);
-  ctx.stroke();
-}
-
-// ---------- paper ----------
-
-export function drawPage(ctx, style) {
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, PAGE_W, PAGE_H);
-  const s = SPACING;
-  if (style === 'lined') {
-    ctx.strokeStyle = LINE; ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let y = s * 3; y < PAGE_H - s; y += s) { ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); }
-    ctx.stroke();
-    ctx.strokeStyle = MARGIN;
-    ctx.beginPath(); ctx.moveTo(s * 2.5, 0); ctx.lineTo(s * 2.5, PAGE_H); ctx.stroke();
-  } else if (style === 'grid') {
-    ctx.strokeStyle = GRID; ctx.lineWidth = 0.75;
-    ctx.beginPath();
-    for (let x = s; x < PAGE_W; x += s) { ctx.moveTo(x, 0); ctx.lineTo(x, PAGE_H); }
-    for (let y = s; y < PAGE_H; y += s) { ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); }
-    ctx.stroke();
-  } else if (style === 'dotted') {
-    ctx.fillStyle = DOT;
-    ctx.beginPath();
-    for (let y = s; y < PAGE_H; y += s) {
-      for (let x = s; x < PAGE_W; x += s) { ctx.moveTo(x + 1.6, y); ctx.arc(x, y, 1.6, 0, Math.PI * 2); }
-    }
-    ctx.fill();
-  }
-}
 
 // ---------- typed text (see text.js) ----------
 
@@ -219,23 +43,26 @@ export function pagesUsed(strokes, texts = []) {
 
 /** One page with its ink and text, as a canvas `scale` × the page size. */
 export function renderPageImage(strokes, texts, paper, index, scale = 2) {
-  const c = document.createElement('canvas');
-  c.width = Math.round(PAGE_W * scale); c.height = Math.round(PAGE_H * scale);
-  const ctx = c.getContext('2d');
-  ctx.scale(scale, scale);
-  drawPage(ctx, paper);
-  const top = pageTop(index);
-  ctx.translate(0, -top);
-  const r = { x: 0, y: top, w: PAGE_W, h: PAGE_H };
-  ctx.save();
-  ctx.beginPath(); ctx.rect(0, top, PAGE_W, PAGE_H); ctx.clip();
-  for (const t of texts) if (t.page === index) placeText(ctx, t);
-  for (const s of strokes) if (overlaps(s.b, r)) drawStroke(ctx, s);
-  ctx.restore();
+  const c = pageCanvas(scale);
+  paintPage(c.getContext('2d'), { strokes, paper, index, scale }, ctx => placeTexts(ctx, texts, index));
   return c;
 }
 
-const overlaps = (b, r) => !(b[2] < r.x || b[0] > r.x + r.w || b[3] < r.y || b[1] > r.y + r.h);
+/** Only a page's text, on a clear canvas: drawn here, for page-worker.js, which has no fonts or MathJax. */
+export function renderPageTexts(texts, index, scale) {
+  const c = pageCanvas(scale), ctx = c.getContext('2d');
+  ctx.scale(scale, scale);
+  ctx.translate(0, -pageTop(index));
+  placeTexts(ctx, texts, index);
+  return c;
+}
+
+function pageCanvas(scale) {
+  const c = document.createElement('canvas');
+  c.width = Math.round(PAGE_W * scale); c.height = Math.round(PAGE_H * scale);
+  return c;
+}
+function placeTexts(ctx, texts, index) { for (const t of texts) if (t.page === index) placeText(ctx, t); }
 
 function distToSegment(px, py, a, b) {
   const dx = b.x - a.x, dy = b.y - a.y;
@@ -243,6 +70,14 @@ function distToSegment(px, py, a, b) {
   let t = len2 ? ((px - a.x) * dx + (py - a.y) * dy) / len2 : 0;
   t = Math.max(0, Math.min(1, t));
   return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+}
+
+/** The shortest distance between the lines p → q and a → b. */
+function segmentDist(p, q, a, b) {
+  const side = (o, d, e) => (d.x - o.x) * (e.y - o.y) - (d.y - o.y) * (e.x - o.x);
+  if (side(p, q, a) * side(p, q, b) < 0 && side(a, b, p) * side(a, b, q) < 0) return 0;   // they cross
+  return Math.min(distToSegment(p.x, p.y, a, b), distToSegment(q.x, q.y, a, b),
+    distToSegment(a.x, a.y, p, q), distToSegment(b.x, b.y, p, q));
 }
 
 function insidePolygon(x, y, poly) {
@@ -297,6 +132,7 @@ export class Editor {
     this.seq = null;            // the current run of finger touches (from first down to last up)
     this.lastTap = null;        // for double tap
     this.penUpAt = -Infinity;
+    this.wroteAt = -Infinity;   // when the last stroke that wasn't a dot ended
     this.pen = null;
 
     root.addEventListener('pointerdown', e => this.#down(e));
@@ -312,7 +148,8 @@ export class Editor {
 
   // ----- note & view -----
 
-  setNote(strokes, paper, texts = []) {
+  /** y: how far down it was scrolled before (an earlier `oy`). */
+  setNote(strokes, paper, texts = [], y = 0) {
     // A stroke or scroll still going belongs to the note before: it must not land in this one.
     clearTimeout(this.holdTimer); this.holdTimer = 0;
     this.pen = null; this.cur = null; this.penTap = null; this.moving = false;
@@ -326,7 +163,10 @@ export class Editor {
     this.sel = null; this.onSelection?.(null);
     this.pageCount = pagesUsed(strokes, texts) + 1;
     this.#prepare(strokes);
-    this.zoom = this.#fit(); this.ox = 0; this.oy = 0;
+    this.#measure();
+    this.zoom = this.#fit(); this.ox = 0;
+    // No further than a blank page below the ink: #clamp would add pages to get there.
+    this.oy = Math.max(0, Math.min(y, contentHeight(this.pageCount) - (PAGE_H + GAP) / 2 - this.viewH / this.zoom));
     this.#clamp();
     this.#clearLive();
     this.render();
@@ -365,19 +205,26 @@ export class Editor {
     if ('kind' in changes && changes.kind !== 'lasso') this.clearSelection();
   }
 
-  resize() {
+  /** Takes in the size on screen. False if it's the same as before. */
+  #measure() {
     const r = this.root.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-    if (!r.width || !r.height) return;
+    if (!r.width || !r.height) return false;
     this.rect = r;
-    if (r.width === this.viewW && r.height === this.viewH && dpr === this.dpr) return;
-    const redraw = !this.viewW || dpr !== this.dpr;   // the first time, or a new pixel density
-    const ratio = this.viewW ? this.zoom / this.#fit() : 1;
+    if (r.width === this.viewW && r.height === this.viewH && dpr === this.dpr) return false;
     this.viewW = r.width; this.viewH = r.height;
     this.dpr = dpr;
     for (const c of [this.live, this.pred]) {
       c.width = Math.round(r.width * this.dpr);
       c.height = Math.round(r.height * this.dpr);
     }
+    return true;
+  }
+
+  resize() {
+    const before = this.viewW, dpr = this.dpr;
+    const ratio = before ? this.zoom / this.#fit() : 1;
+    if (!this.#measure()) return;
+    const redraw = !before || dpr !== this.dpr;   // the first time, or a new pixel density
     this.zoom = ratio * this.#fit();
     this.#clamp();
     if (redraw) return this.render();
@@ -591,7 +438,18 @@ export class Editor {
     }
   }
 
-  /** Redraws only part of the page (used while erasing). */
+  /** Redraws only where the ink differs from `before`, an earlier `strokes`. */
+  #renderChange(before) {
+    const was = new Set(before), is = new Set(this.strokes);
+    let dirty = null;
+    for (const s of before) if (!is.has(s)) dirty = union(dirty, rectOf(s.b));
+    for (const s of this.strokes) if (!was.has(s)) dirty = union(dirty, rectOf(s.b));
+    if (dirty) this.#renderRect(dirty);
+    this.requestRender(true);   // for pages the change added
+    if (!this.pen) this.#drawSelection();
+  }
+
+  /** Redraws only part of the page. */
   #renderRect(r) {
     // Snapped to whole device pixels: a clip edge through the middle of a
     // pixel blends the redraw with the old one there and leaves a faint seam.
@@ -639,6 +497,8 @@ export class Editor {
     if (!this.liveDirty) return;
     this.liveDirty = false;
     this.predBox = null; this.eraserAt = null;
+    this.lifted = false;
+    this.live.style.transform = this.live.style.opacity = '';
     for (const c of [this.live, this.pred]) {
       const ctx = c.getContext('2d');
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -661,19 +521,21 @@ export class Editor {
 
   undo() {
     if (!this.undoStack.length) return;
-    this.redoStack.push(this.strokes);
+    const before = this.strokes;
+    this.redoStack.push(before);
     this.strokes = this.undoStack.pop();
     this.clearSelection();
-    this.render();
+    this.#renderChange(before);
     this.onChange?.();
   }
 
   redo() {
     if (!this.redoStack.length) return;
-    this.undoStack.push(this.strokes);
+    const before = this.strokes;
+    this.undoStack.push(before);
     this.strokes = this.redoStack.pop();
     this.clearSelection();
-    this.render();
+    this.#renderChange(before);
     this.onChange?.();
   }
 
@@ -711,7 +573,7 @@ export class Editor {
         this.pen.start = pt;
         this.moving = true;
         this.onSelection?.(null);
-        this.render();
+        this.#renderRect(rectOf(this.sel.box));   // without the strokes being moved
         this.#drawMovingSelection(0, 0);
       } else {
         this.clearSelection();
@@ -724,8 +586,27 @@ export class Editor {
       this.#clearLive();
       const ctx = this.#liveCtx();
       this.#transform(ctx);
-      drawStroke(ctx, this.cur);
+      if (kind === 'highlighter') {
+        // Drawn solid on an overlay that's see-through as a whole. So it can be
+        // drawn a piece at a time, without the pieces darkening where they meet.
+        this.live.style.opacity = HIGHLIGHT_ALPHA;
+        this.#drawHighlighter(ctx, [pt]);
+      } else {
+        drawStroke(ctx, this.cur);
+      }
     }
+  }
+
+  /** The newest piece of a highlighter stroke, on through these points. */
+  #drawHighlighter(ctx, points) {
+    const s = this.cur, n = s.p.length - 3 * points.length;
+    styleFor(ctx, s);
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = s.w;
+    ctx.beginPath();
+    if (n) ctx.moveTo(s.p[n - 3], s.p[n - 2]); else ctx.moveTo(points[0].x - 0.01, points[0].y);
+    for (const q of points) ctx.lineTo(q.x, q.y);
+    ctx.stroke();
   }
 
   #move(e) {
@@ -789,7 +670,7 @@ export class Editor {
     const last = list[list.length - 1];
 
     if (pen.mode === 'ink') {
-      const s = this.cur;
+      const s = this.cur, added = [];
       const ctx = this.#liveCtx();
       this.#transform(ctx);
       styleFor(ctx, s);
@@ -799,19 +680,14 @@ export class Editor {
         if (Math.hypot(pt.x - s.p[n - 3], pt.y - s.p[n - 2]) < minStep) continue;
         // Pressure jitters from sample to sample: smoothed, so the width doesn't wobble.
         s.p.push(pt.x, pt.y, s.p[n - 1] + (pt.p - s.p[n - 1]) * 0.35);
+        added.push(pt);
         // A piece of curve is known once the point after it is: the newest
         // piece is drawn each frame with the prediction (#drawPrediction).
         if (s.t !== 'highlighter' && s.p.length >= 9) drawSegment(ctx, s, s.p.length - 6, step);
       }
       ctx.globalAlpha = 1;
-      if (s.t === 'highlighter') {
-        // Redrawn whole so overlapping pieces don't darken.
-        this.#clearLive();
-        this.liveDirty = true;
-        this.#transform(ctx);
-        drawStroke(ctx, s);
-      }
-      this.#drawPrediction(pen);
+      if (s.t === 'highlighter') { if (added.length) this.#drawHighlighter(ctx, added); }
+      else this.#drawPrediction(pen);
     } else if (pen.mode === 'erase') {
       let dirty = null;
       for (const { pt } of list) {
@@ -844,7 +720,7 @@ export class Editor {
     }
     const s = this.cur;
     const n = s.p.length;
-    if (s.t === 'highlighter' || n < 6) return;
+    if (n < 6) return;
     // The newest piece of curve (it may still bend when the next point comes), then the guess.
     const p = [s.p[n - 6], s.p[n - 5], s.p[n - 4], ...curveBetween(s.p, n - 6, 0.5 / this.zoom)];
     if (this.predictMs) {
@@ -871,13 +747,11 @@ export class Editor {
     this.pen = null;
     this.penUpAt = performance.now();
     if (!pen.cancelled && !cancelled && this.#penDoubleTap(pen)) return;
-    if (pen.cancelled || cancelled) {
-      // After #hold there's nothing left to take back: only the selection's box to show again.
-      if (this.#takeBack(pen)) this.render(); else this.#drawSelection();
-      return;
-    }
+    if (pen.cancelled) return this.#drawSelection();   // #hold took everything back; show the selection's box again
+    if (cancelled) return this.#takeBack(pen);
     if (pen.mode === 'ink') {
-      const s = makeStroke(this.cur.t, this.cur.c, this.cur.w, densify(this.cur.p));
+      if (this.cur.p.length > 3) this.wroteAt = this.penUpAt;   // more than a dot
+      const s = finishStroke(this.cur);
       this.cur = null;
       this.strokes = [...this.strokes, s];
       this.#eachTile({ x: s.b[0], y: s.b[1], w: s.b[2] - s.b[0], h: s.b[3] - s.b[1] }, ctx => drawStroke(ctx, s));
@@ -890,22 +764,25 @@ export class Editor {
       this.#finishLasso(pen.path);
     } else if (pen.mode === 'move') {
       this.moving = false;
-      const dx = pen.dx || 0, dy = pen.dy || 0;
-      if (Math.hypot(dx, dy) * this.zoom > 0.5) {
-        const moved = new Set();
-        this.strokes = this.strokes.map(s => {
-          if (!this.sel.set.has(s)) return s;
-          const p = s.p.slice();
-          for (let i = 0; i < p.length; i += 3) { p[i] += dx; p[i + 1] += dy; }
-          const copy = makeStroke(s.t, s.c, s.w, p);
-          moved.add(copy);
-          return copy;
-        });
-        this.sel = { set: moved, box: [this.sel.box[0] + dx, this.sel.box[1] + dy, this.sel.box[2] + dx, this.sel.box[3] + dy] };
-        this.#commit(pen.before);
-      }
       this.#clearLive();
-      this.render();
+      const dx = pen.dx || 0, dy = pen.dy || 0, box = this.sel.box;
+      if (Math.hypot(dx, dy) * this.zoom <= 0.5) {   // put back where it was
+        this.#renderRect(rectOf(box));
+        this.#drawSelection();
+        return;
+      }
+      const moved = new Set();
+      this.strokes = this.strokes.map(s => {
+        if (!this.sel.set.has(s)) return s;
+        const p = s.p.slice();
+        for (let i = 0; i < p.length; i += 3) { p[i] += dx; p[i + 1] += dy; }
+        const copy = makeStroke(s.t, s.c, s.w, p);
+        moved.add(copy);
+        return copy;
+      });
+      this.sel = { set: moved, box: [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy] };
+      this.#commit(pen.before);
+      this.#renderChange(pen.before);
     }
   }
 
@@ -918,19 +795,20 @@ export class Editor {
     const still = Math.hypot(last.cx - pen.sx, last.cy - pen.sy) <= HOLD_SLOP;
     if (!still || now - pen.t0 > PEN_TAP_MS || pen.mode === 'move') { this.penTap = null; return false; }
     const first = this.penTap;
-    if (!first || now - first.t > DOUBLE_TAP_MS || Math.hypot(pen.sx - first.x, pen.sy - first.y) > PEN_DOUBLE_DIST) {
-      this.penTap = { t: now, x: pen.sx, y: pen.sy, before: pen.before, undoLen: pen.undoLen, redo: pen.redo };
+    if (!first || now - first.t > DOUBLE_TAP_MS || Math.hypot(pen.sx - first.x, pen.sy - first.y) > first.reach) {
+      const reach = pen.t0 - this.wroteAt < WRITING_MS ? PEN_DOUBLE_DIST_WRITING : PEN_DOUBLE_DIST;
+      this.penTap = { t: now, x: pen.sx, y: pen.sy, reach, before: pen.before, undoLen: pen.undoLen, redo: pen.redo };
       return false;
     }
     this.penTap = null;
-    const changed = this.strokes !== first.before;
+    const dotted = this.strokes, changed = dotted !== first.before;
     this.strokes = first.before;
     this.undoStack.length = Math.min(this.undoStack.length, first.undoLen);
     this.redoStack = first.redo;
     this.cur = null;
     this.#clearLive();
     if (pen.mode === 'lasso') this.clearSelection();
-    this.render();
+    this.#renderChange(dotted);
     if (changed) this.onChange?.();
     this.onRing?.(pen.sx, pen.sy);
     return true;
@@ -942,18 +820,18 @@ export class Editor {
     const pen = this.pen;
     if (!pen || pen.cancelled) return;
     pen.cancelled = true;
-    if (this.#takeBack(pen)) this.render();
+    this.#takeBack(pen);
     this.onRing?.(pen.sx, pen.sy);
   }
 
-  /** Undoes what the Pencil's touch did so far. True if the page has to be redrawn (ink is only on the overlay until it lifts). */
+  /** Undoes what the Pencil's touch did so far. */
   #takeBack(pen) {
-    const redraw = this.moving || this.strokes !== pen.before;
-    this.moving = false;
+    const now = this.strokes;
     this.strokes = pen.before;
     this.cur = null;
     this.#clearLive();
-    return redraw;
+    if (this.moving) { this.moving = false; this.#renderRect(rectOf(this.sel.box)); }
+    this.#renderChange(now);
   }
 
   // ----- eraser -----
@@ -984,7 +862,13 @@ export class Editor {
 
   #hits(s, a, b, reach) {
     const p = s.p;
-    for (let i = 0; i < p.length; i += 3) if (distToSegment(p[i], p[i + 1], a, b) < reach) return true;
+    let from = { x: p[0], y: p[1] };
+    if (distToSegment(from.x, from.y, a, b) < reach) return true;
+    for (let i = 3; i < p.length; i += 3) {
+      const to = { x: p[i], y: p[i + 1] };
+      if (segmentDist(from, to, a, b) < reach) return true;
+      from = to;
+    }
     return false;
   }
 
@@ -1127,6 +1011,11 @@ export class Editor {
   }
 
   #drawMovingSelection(dx, dy) {
+    if (this.lifted) {
+      const px = d => Math.round(d * this.zoom * this.dpr) / this.dpr;   // whole device pixels, so it stays sharp
+      this.live.style.transform = `translate3d(${px(dx)}px, ${px(dy)}px, 0)`;
+      return;
+    }
     this.#clearLive();
     const ctx = this.#liveCtx();
     this.#transform(ctx);
@@ -1134,7 +1023,11 @@ export class Editor {
     ctx.translate(dx, dy);
     for (const s of this.strokes) if (this.sel.set.has(s)) drawStroke(ctx, s);
     ctx.restore();
-    this.#strokeBox(ctx, this.sel.box, dx, dy);
+    const b = this.sel.box, v = this.#visible();
+    this.#strokeBox(ctx, b, dx, dy);
+    // All of it on screen: from here on the overlay moves, and nothing needs drawing.
+    // (Otherwise the rest has to be drawn as it's dragged into view.)
+    this.lifted = !dx && !dy && b[0] >= v.x && b[1] >= v.y && b[2] <= v.x + v.w && b[3] <= v.y + v.h;
   }
 
   clearSelection() {
@@ -1149,7 +1042,7 @@ export class Editor {
     this.strokes = this.strokes.filter(s => !this.sel.set.has(s));
     this.sel = null;
     this.#commit(before);
-    this.render();
+    this.#renderChange(before);
   }
 
   duplicateSelection() {
@@ -1165,7 +1058,7 @@ export class Editor {
     const b = this.sel.box;
     this.sel = { set: new Set(copies), box: [b[0] + d, b[1] + d, b[2] + d, b[3] + d] };
     this.#commit(before);
-    this.render();
+    this.#renderChange(before);
   }
 
   // ----- fingers: scroll, zoom, two-finger tap -----
@@ -1418,9 +1311,3 @@ export class Editor {
 
   inkPages() { return pagesUsed(this.strokes, this.texts); }
 }
-
-// ----- saving -----
-
-/** Compact form for storage: no bounds or paths (makeStroke has rounded the numbers). */
-export const packStrokes = strokes => strokes.map(({ t, c, w, p }) => ({ t, c, w, p }));
-export const unpackStrokes = data => (data ?? []).map(s => makeStroke(s.t, s.c, s.w, s.p));

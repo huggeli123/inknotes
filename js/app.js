@@ -1,5 +1,5 @@
 import { Store } from './store.js';
-import { Editor, packStrokes, unpackStrokes, renderPageImage } from './editor.js';
+import { Editor, renderPageImage } from './editor.js';
 import { pagesToPdf } from './pdf.js';
 import { Sync, HOME } from './sync.js';
 
@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 23;
+const APP_VERSION = 24;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -123,6 +123,13 @@ if (location.host !== new URL(HOME).host && !location.host.startsWith('localhost
   $('#tree').before(banner);
 }
 store.onDrawingChange = id => sync.noteChanged(id);
+store.onDelete = (kind, id) => sync.deleted(kind, id);
+store.onTrouble = err => {
+  if (err) console.warn('saving', err);
+  $('#warning').hidden = !err;
+  $('#warning').textContent = `Your last changes aren't saved${err?.name === 'QuotaExceededError' ? ': this device is out of space' : ''}. `
+    + 'Keep InkNotes open: it will keep trying.';
+};
 
 function showClaudePanel() {
   const panel = $('#claudePanel');
@@ -180,10 +187,10 @@ function showClaudePanel() {
   panel.hidden = false;
 }
 
-function scheduleSave() {
+function scheduleSave(ms = 400) {
   unsaved = true;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(saveNow, 400);
+  saveTimer = setTimeout(() => saveNow().catch(() => {}), ms);   // (store.onTrouble says so if it fails)
 }
 /** Saves the open note if it changed (only looking at a note must not mark it as changed). */
 function saveNow() {
@@ -192,9 +199,9 @@ function saveNow() {
   if (currentId && unsaved) {
     const id = currentId;
     unsaved = false;
-    saving = store.saveDrawing(id, packStrokes(editor.strokes)).then(renderTree, err => {
+    saving = store.saveDrawing(id, editor.strokes).then(renderTree, err => {
       saving = Promise.resolve();
-      if (id === currentId) unsaved = true;   // try again next time
+      if (id === currentId) scheduleSave(5000);   // try again
       throw err;
     });
   }
@@ -466,6 +473,15 @@ async function restartIntoUpdate(latest) {
 }
 
 // ---------- notes ----------
+// How far down each note was scrolled when last open: {note id: page units}.
+const places = JSON.parse(localStorage.getItem('inknotes.places') || '{}');
+function savePlace() {
+  if (!currentId) return;
+  places[currentId] = Math.round(editor.oy);
+  for (const id of Object.keys(places)) if (!store.note(id)) delete places[id];
+  localStorage.setItem('inknotes.places', JSON.stringify(places));
+}
+
 let opening = 0;
 async function openNote(id, reload = false) {
   const turn = ++opening;
@@ -474,18 +490,19 @@ async function openNote(id, reload = false) {
     selectedFolder = store.note(id)?.folderId ?? null;
     return renderTree();
   }
-  const strokes = unpackStrokes(await store.loadDrawing(id));
+  const strokes = await store.openDrawing(id);
   const note = store.note(id);
   if (!note || turn !== opening) return;   // deleted, or another note tapped, while this one loaded
   // Everything switches together from here on, with no waiting in between:
   // saving and syncing take the ink on screen to be currentId's.
   if (id !== currentId) saveNow();         // ink drawn on the last note while this one loaded
+  savePlace();
   currentId = id;
   selectedFolder = note.folderId ?? null;
   localStorage.setItem('inknotes.current', id);
   document.body.classList.add('has-note');
   $('#title').value = note.title;
-  editor.setNote(strokes, note.paper || 'lined', sync.textsFor(id));
+  editor.setNote(strokes, note.paper || 'lined', sync.textsFor(id), places[id]);
   updateUndo();
   renderTree();
 }
@@ -742,8 +759,9 @@ $('#scrim').addEventListener('click', () => setSidebar(false));
 // Stop Safari zooming the whole page with a pinch or double tap.
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault());
-document.addEventListener('visibilitychange', () => { if (document.hidden) { saveNow(); store.flushLibrary(); } });
-window.addEventListener('pagehide', () => { saveNow(); store.flushLibrary(); });
+const saveAll = () => { savePlace(); saveNow().catch(() => {}); store.flushLibrary().catch(() => {}); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveAll(); });
+window.addEventListener('pagehide', saveAll);
 
 for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], ['libraryMore', 'more'], ['toggleSidebar', 'sidebar'],
   ['undo', 'undo'], ['redo', 'redo'], ['paperBtn', 'grid'], ['exportBtn', 'share']]) {
@@ -765,23 +783,28 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
 })();
 
 if ('serviceWorker' in navigator && window.isSecureContext && location.hostname !== 'localhost') {
+  const workers = navigator.serviceWorker;
+  // One that's there already stays, whatever version its address names: a new version arrives
+  // through its update check. Registering this version's address as well would install it all
+  // a second time, and restart the app twice.
   // updateViaCache 'none': always ask the server for sw.js, never a browser-cached copy.
-  navigator.serviceWorker.register(`sw.js?v=${APP_VERSION}`, { updateViaCache: 'none' }).then(reg => {
-    // Look for a new version whenever the app comes back to the front.
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update(); });
+  workers.getRegistration().then(reg => reg ?? workers.register(`sw.js?v=${APP_VERSION}`, { updateViaCache: 'none' })).then(reg => {
+    // Look for a new version now, and whenever the app comes back to the front.
+    const check = () => reg.update().catch(() => {});   // (offline)
+    check();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
   });
   // A new version took over. Switch to it right away if the app only just
   // opened and nothing is unsaved; otherwise the next time it comes back.
-  const hadController = !!navigator.serviceWorker.controller;
+  const hadController = !!workers.controller;
   let updateReady = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
+  workers.addEventListener('controllerchange', () => {
     if (!hadController) return;
-    if (performance.now() < 8000 && !saveTimer && !document.hidden) return location.reload();
+    if (performance.now() < 8000 && !unsaved && !document.hidden) return location.reload();
     // Downloaded while in use: say so, and switch when tapped or the app is reopened.
     updateReady = true;
     $('#version').textContent = `Version ${APP_VERSION} · Update ready, tap to restart`;
     $('#version').classList.add('ready');
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady) location.reload(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady && !unsaved) location.reload(); });
 }
-
