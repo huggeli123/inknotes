@@ -234,3 +234,109 @@ appTest('a new note shows after deleting the folder above the selected one', asy
   await t.page.click('#newNote');
   await t.page.waitForSelector('.row.note');
 });
+
+/** From here on writing ink fails as it does in Safari when there's no space: through the request, not by put() throwing. */
+const failInk = () => {
+  const { put, add } = IDBObjectStore.prototype;
+  window.inkWorks = () => { IDBObjectStore.prototype.put = put; };
+  IDBObjectStore.prototype.put = function (v, k) {
+    if (this.name !== 'drawings') return put.call(this, v, k);
+    put.call(this, v, 'twice');
+    return add.call(this, v, 'twice');
+  };
+};
+const warning = t => t.page.evaluate(() => { const w = document.querySelector('#warning'); return w.hidden ? '' : w.textContent; });
+
+appTest('a write that fails later, by itself, is noticed as well', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(1, 5) }, { id: 'b' }] });
+  await t.launch();
+  await t.page.evaluate(failInk);
+  await t.page.evaluate(() => line(700, 600));
+  await until(async () => /aren't saved/.test(await warning(t)), 'the warning');
+  await t.page.evaluate(() => inkWorks());
+  await until(async () => await warning(t) === '', 'the warning gone', 10000);
+  assert.equal((await stored(t)).ink('a').length, 6);
+});
+
+appTest('a backup is restored whole or not at all', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(1, 5), modified: 5 }] });
+  await t.launch();
+  await t.page.evaluate(failInk);
+  const said = [];
+  t.page.on('dialog', d => said.push(d.message()));
+  const backup = { app: 'InkNotes', version: 1, folders: [], drawings: { z: makeInk(2, 3), a: makeInk(1, 1) },
+    notes: ['z', 'a'].map(id => ({ id, title: 'Z', folderId: null, paper: 'lined', created: 1, modified: 2 })) };
+  const restore = () => t.page.setInputFiles('#restoreInput', { name: 'b.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
+  await restore();
+  await until(() => said.length, 'an answer');
+  assert.match(said[0], /Couldn't restore: \S/);
+  let now = await stored(t);
+  assert.deepEqual([now.library.notes.map(n => n.id), now.ink('a').length, now.ink('z').length], [['a'], 5, 0]);
+  await t.page.evaluate(() => inkWorks());
+  await restore();
+  await until(() => said.length === 2, 'an answer');
+  now = await stored(t);
+  assert.deepEqual([said[1], now.library.notes.map(n => n.id), now.ink('a').length, now.ink('z').length], ['Backup restored.', ['a', 'z'], 1, 6]);
+});
+
+appTest('when the notes can\'t be read at launch, it says so and tries again, keeping what is drawn meanwhile', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(1, 5) }] });
+  await t.page.addInitScript(() => {
+    if (location.pathname !== '/') return;
+    const get = IDBObjectStore.prototype.get;
+    window.broken = true;
+    IDBObjectStore.prototype.get = function (k) { if (broken && k === 'library') throw new DOMException('Connection to Indexed Database server lost', 'UnknownError'); return get.call(this, k); };
+  });
+  await t.launch(null);
+  await until(async () => /can't be opened/.test(await warning(t)), 'the warning');
+  await t.page.evaluate(async () => { document.querySelector('#newNote').click(); await sleep(500); await line(700, 600); await sleep(800); broken = false; });
+  await until(async () => await warning(t) === '', 'the warning gone');
+  await sleep(500);
+  const { library, ink } = await stored(t);
+  assert.equal(library.notes.length, 2);
+  const made = library.notes.find(n => n.id !== 'a').id;
+  assert.deepEqual([ink('a').length, ink(made).length], [5, 1]);
+  assert.ok(await t.page.isVisible('[data-id=a]'));
+});
+
+appTest('leaving the app saves even if the settings have no room', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(1, 5) }] });
+  await t.launch();
+  await t.page.evaluate(async () => {
+    Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+    await line(700, 600);
+    dispatchEvent(new Event('pagehide'));
+    await sleep(100);                       // (less than the 0.4 s after which it's saved anyway)
+  });
+  assert.equal((await stored(t)).ink('a').length, 6);
+});
+
+appTest('ink drawn while another note loads is saved before that note opens', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(1, 5) }, { id: 'b', ink: makeInk(1, 3) }] });
+  await t.launch();
+  await t.page.evaluate(async () => {
+    const { getAll, put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.getAll = function (q) {
+      IDBObjectStore.prototype.getAll = getAll;
+      pointer('down', 3, 700, 600); pointer('move', 3, 760, 620); pointer('up', 3, 760, 620);
+      IDBObjectStore.prototype.put = () => { throw new DOMException('x', 'UnknownError'); };
+      return getAll.call(this, q);
+    };
+    document.querySelector('[data-id=b] .name').click();
+    await sleep(600);
+    IDBObjectStore.prototype.put = put;     // works again from here on
+  });
+  assert.equal(await t.page.inputValue('#title'), 'a', 'the note stays open until its ink is stored');
+  await until(async () => (await stored(t)).ink('a').length === 6, 'the stroke stored', 10000);
+  t.errors.length = 0;
+});
+
+appTest('a stroke drawn just before the app is left is stored', async t => {
+  await seed(t, { notes: [{ id: 'a', ink: makeInk(3, 200) }] });
+  await t.launch();
+  for (let i = 1; i <= 5; i++) {
+    await t.page.evaluate(y => line(700, y), 400 + i * 40);
+    await t.launch();
+    assert.equal((await stored(t)).ink('a').length, 600 + i);
+  }
+});

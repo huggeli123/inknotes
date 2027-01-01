@@ -119,7 +119,9 @@ serverTest('two devices never delete or undo each other\'s notes', async launch 
   await synced(b);
   assert.deepEqual([(await s.ink('x', 0)).length, (await s.ink('x', 1)).length], [22, 21]);
 
-  // A deletes it: gone. B draws on it again: back, whole.
+  // A, which has the latest change, deletes it: gone. B draws on it again: back, whole.
+  await a.page.evaluate(() => line(700, 800));
+  await synced(a);
   await choose(a, '[data-id=x]', 'Delete Note');
   await synced(a);
   assert.equal(await s.note('x'), undefined);
@@ -189,6 +191,154 @@ serverTest('an old version of the app, or a device with old copies, can\'t do ha
   assert.deepEqual(need, { notes: ['q', 'r'], folders: ['h'] });
   // Only the right key gets in.
   assert.equal((await fetch(`${server.origin}/api/changes`, { method: 'PUT', body: '{}' })).status, 401);
+});
+
+/** Draws a line on a page (from 0) of the open note. */
+const draw = (t, page, y = 600) => t.page.evaluate(async ([page, y]) => {
+  const c = document.querySelector('#canvas'), wheel = deltaY => c.dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: 700, clientY: 500, bubbles: true, cancelable: true }));
+  wheel(-1e5); await sleep(150);
+  wheel(page * 1188 * c.clientWidth / 820); await sleep(200);
+  await line(700, y);
+}, [page, y]);
+/** Two devices with the same notes, both synced. */
+const two = async (launch, notes) => {
+  const a = await launch(notes), b = await launch(notes);
+  await connect(a);
+  await link(a, b);
+  return [a, b, await onServer(a)];
+};
+const offline = async (t, off) => { await t.context.setOffline(off); if (!off) await t.page.evaluate(() => dispatchEvent(new Event('online'))); };
+const inks = async (s, id, count) => Promise.all([...Array(count).keys()].map(async n => (await s.ink(id, n))?.length ?? null));
+const paper = async (t, name) => { await t.page.click('#paperBtn'); await t.page.click(`#menu button:has-text("${name}")`); };
+
+serverTest('ink drawn offline goes up, also when another device changed the note since', async launch => {
+  const [a, b, s] = await two(launch, [{ id: 'x', ink: makeInk(1, 5) }]);
+  await offline(a, true);
+  await draw(a, 1);
+  await sleep(600);
+  await draw(b, 0);
+  await synced(b);
+  await offline(a, false);
+  await until(async () => (await inks(s, 'x', 2)).join() === '6,1', 'both devices\' ink on the server', 15000);
+  await synced(a);
+  // A new device gets all of it.
+  const c = await launch([]);
+  await link(a, c);
+  assert.deepEqual((await stored(c)).ink('x').length, 7);
+});
+
+serverTest('an old copy of a page never replaces newer ink on it', async launch => {
+  const [a, b, s] = await two(launch, [{ id: 'x', ink: makeInk(3, 5) }]);
+  await draw(a, 0);
+  await synced(a);
+  await draw(b, 1);                        // B is now the last to have changed the note, with an old first page
+  await synced(b);
+  await s.claude('add_text', { note_id: 'x', text: 'Well done', page: 1, y: 900 });
+  await synced(a); await synced(b);
+  assert.deepEqual(await inks(s, 'x', 3), [6, 6, 5], 'after Claude wrote on the page');
+  await paper(b, 'Grid');
+  await synced(b);
+  assert.deepEqual(await inks(s, 'x', 3), [6, 6, 5], 'after B changed the paper');
+
+  // Claude asks something on a page of its own, A answers, and B, which has never had ink there, connects later.
+  await offline(b, true);
+  await s.claude('add_text', { note_id: 'x', text: 'What is 2+2?', page: 4, y: 100 });
+  await synced(a);
+  await draw(a, 3);
+  await synced(a);
+  await draw(b, 2);
+  await offline(b, false);
+  await b.launch();
+  await synced(b);
+  assert.deepEqual(await inks(s, 'x', 4), [6, 6, 6, 1]);
+  await s.claude('delete_text', { text_id: (await s.claude('view_note', { note_id: 'x', pages: [4] })).match(/id (\w+) at/)[1] });
+  await synced(a); await synced(b);
+  assert.deepEqual(await inks(s, 'x', 4), [6, 6, 6, 1], 'after the question is gone');
+});
+
+serverTest('emptying a page leaves another device\'s pages, and no old copy brings it back', async launch => {
+  const [a, b, s] = await two(launch, [{ id: 'x', ink: makeInk(3, 5) }]);
+  await draw(a, 3);
+  await synced(a);
+  assert.deepEqual([(await s.note('x')).pages, await inks(s, 'x', 4)], [4, [5, 5, 5, 1]]);
+  await b.page.click('[data-tool=lasso]');
+  await b.page.evaluate(async () => {
+    const c = document.querySelector('#canvas'), r = c.getBoundingClientRect();
+    c.dispatchEvent(new WheelEvent('wheel', { deltaY: 2 * 1188 * r.width / 820, clientX: 700, clientY: 500, bubbles: true, cancelable: true }));
+    await sleep(300);
+    await pencil([[r.left + 5, r.top + 5], [r.right - 5, r.top + 5], [r.right - 5, r.bottom - 5], [r.left + 5, r.bottom - 5], [r.left + 5, r.top + 5]]);
+    await sleep(200);
+    document.querySelector('[data-sel=delete]').click();
+  });
+  await synced(b);
+  assert.deepEqual([(await s.note('x')).pages, await inks(s, 'x', 4)], [4, [5, 5, null, 1]], 'page 3 emptied on B');
+  await paper(a, 'Grid');                  // A sends every page again, with the old page 3
+  await synced(a);
+  assert.deepEqual(await inks(s, 'x', 4), [5, 5, null, 1]);
+  await draw(a, 2);                        // but what A draws there now is newer
+  await synced(a);
+  assert.deepEqual(await inks(s, 'x', 4), [5, 5, 6, 1]);
+});
+
+serverTest('a deletion doesn\'t take what another device drew since', async launch => {
+  const [a, b, s] = await two(launch, [{ id: 'y', ink: makeInk(1, 3) }, { id: 'x', ink: makeInk(1, 5) }]);
+  await open(b, 'x');
+  await offline(a, true);
+  for (const id of ['x', 'y']) await choose(a, `[data-id=${id}]`, 'Delete Note');
+  await draw(b, 0);
+  await synced(b);
+  await offline(a, false);
+  await until(async () => !await s.note('y'), 'the other note deleted', 15000);
+  assert.deepEqual(await inks(s, 'x', 1), [6]);
+});
+
+serverTest('a device whose clock was ahead once still syncs', async launch => {
+  const a = await launch([{ id: 'x', ink: makeInk(1, 5), modified: Date.now() + 864e5 }]);
+  await connect(a);
+  await draw(a, 0);
+  await synced(a);
+  assert.deepEqual(await inks(await onServer(a), 'x', 1), [6]);
+});
+
+serverTest('a note the server lost comes back with its ink, even when the answer asking for it is lost', async launch => {
+  const a = await launch([{ id: 'x', ink: makeInk(2, 5) }]);
+  await connect(a);
+  const s = await onServer(a);
+  await s.call('/api/changes', { method: 'PUT', body: JSON.stringify({ gone: { notes: { x: Date.now() } } }) });
+  assert.deepEqual(await inks(s, 'x', 2), [null, null]);
+  await a.page.evaluate(() => localStorage.removeItem('inknotes.sync.list'));   // as on the first launch of version 24
+  let asked = 0;
+  await a.context.route('**/api/changes', async r => { if (!asked++) { await r.fetch(); await r.abort(); } else await r.continue(); });
+  await a.launch();
+  await until(async () => (await inks(s, 'x', 2)).join() === '5,5', 'its ink', 20000);
+});
+
+serverTest('linking again after it failed halfway brings all the ink, and loses none on the server', async launch => {
+  const a = await launch([{ id: 'p', ink: makeInk(2, 5) }, { id: 'q', ink: makeInk(3, 5) }, { id: 'r', ink: makeInk(2, 5) }]);
+  await connect(a);
+  const s = await onServer(a), b = await launch([]);
+  await b.page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (v, k) { if (k[0] === 'q' && !window.works) throw new DOMException('full', 'QuotaExceededError'); return put.call(this, v, k); };
+  });
+  await panel(a);
+  for (const works of [false, true]) {
+    await a.page.click('[data-act=close]');
+    await panel(a);
+    await a.page.click('[data-act=pair]');
+    const code = await a.page.textContent('.code');
+    await b.page.evaluate(w => { works = w; }, works);
+    await panel(b);
+    await b.page.fill('.codein', code);
+    await b.page.click('[data-act=link]');
+    if (works) await b.page.waitForSelector('[data-act=pair]');
+    else await until(async () => await b.page.textContent('#claudePanel .error'), 'the failure');
+    await done(b);
+  }
+  await synced(b);
+  const { ink } = await stored(b);
+  assert.deepEqual(['p', 'q', 'r'].map(id => ink(id).length), [10, 15, 10]);
+  assert.deepEqual([await inks(s, 'p', 2), await inks(s, 'q', 3), await inks(s, 'r', 2)], [[5, 5], [5, 5, 5], [5, 5]]);
 });
 
 serverTest('Claude\'s notes and text reach the app, and the app\'s pages reach Claude', async launch => {

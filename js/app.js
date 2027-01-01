@@ -29,15 +29,20 @@ const icon = (name, cls = '') =>
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const $ = sel => document.querySelector(sel);
+/** For settings: nothing else may stop because there's no room for one. */
+const remember = (key, value) => { try { localStorage.setItem(key, value); } catch (err) { console.warn(key, err); } };
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
 const APP_VERSION = 24;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
-  await saveNow(); await store.flushLibrary();
-  location.reload();
+  restart();
 });
+async function restart() {
+  try { await saveNow(); await store.flushLibrary(); } catch { return; }   // (the warning is showing)
+  location.reload();
+}
 
 // ---------- tools ----------
 const TOOLS = [
@@ -58,7 +63,7 @@ const tools = Object.assign({
 }, JSON.parse(localStorage.getItem('inknotes.tools') || '{}'));
 let previousKind = 'pen';
 
-function saveTools() { localStorage.setItem('inknotes.tools', JSON.stringify(tools)); }
+function saveTools() { remember('inknotes.tools', JSON.stringify(tools)); }
 
 function editorTool() {
   const k = tools.kind;
@@ -97,7 +102,7 @@ let currentId = null;
 let selectedFolder = null;      // where new notes and folders go
 let saveTimer = 0;
 let unsaved = false;            // the open note has ink that isn't in storage yet
-let saving = Promise.resolve(); // the save under way, or the last one
+let saving = null;              // the save under way
 
 const editor = new Editor($('#canvas'), {
   fingerDraws,
@@ -123,11 +128,12 @@ if (location.host !== new URL(HOME).host && !location.host.startsWith('localhost
   $('#tree').before(banner);
 }
 store.onDrawingChange = id => sync.noteChanged(id);
-store.onDelete = (kind, id) => sync.deleted(kind, id);
-store.onTrouble = err => {
-  if (err) console.warn('saving', err);
+store.onDelete = (kind, item) => sync.deleted(kind, item);
+store.onTrouble = (err, what) => {
+  if (err) console.warn(what, err);
   $('#warning').hidden = !err;
-  $('#warning').textContent = `Your last changes aren't saved${err?.name === 'QuotaExceededError' ? ': this device is out of space' : ''}. `
+  if (what === 'load') $('#warning').textContent = "Your notes can't be opened yet. Keep InkNotes open: it will keep trying.";
+  else $('#warning').textContent = `Your last changes aren't saved${err?.name === 'QuotaExceededError' ? ': this device is out of space' : ''}. `
     + 'Keep InkNotes open: it will keep trying.';
 };
 
@@ -199,13 +205,14 @@ function saveNow() {
   if (currentId && unsaved) {
     const id = currentId;
     unsaved = false;
-    saving = store.saveDrawing(id, editor.strokes).then(renderTree, err => {
-      saving = Promise.resolve();
+    const save = saving = store.saveDrawing(id, editor.strokes).finally(() => {
+      if (saving === save) saving = null;
+    }).then(renderTree, err => {
       if (id === currentId) scheduleSave(5000);   // try again
       throw err;
     });
   }
-  return saving;
+  return saving ?? Promise.resolve();
 }
 
 // ---------- sidebar ----------
@@ -413,7 +420,7 @@ $('#libraryMore').addEventListener('click', e => showMenu(e.currentTarget, [
   { label: 'Restore from Backup…', action: () => $('#restoreInput').click() },
   { label: 'Ink Prediction…', action: () => showMenu($('#libraryMore'), PREDICTION.map(([label, ms]) => ({
     label, checked: editor.predictMs === ms,
-    action: () => { editor.predictMs = ms; localStorage.setItem('inknotes.predictMs', ms); },
+    action: () => { editor.predictMs = ms; remember('inknotes.predictMs', ms); },
   }))) },
   { label: 'Connect to Claude…', action: showClaudePanel },
   { label: 'Check for Update', action: checkForUpdate },
@@ -479,7 +486,7 @@ function savePlace() {
   if (!currentId) return;
   places[currentId] = Math.round(editor.oy);
   for (const id of Object.keys(places)) if (!store.note(id)) delete places[id];
-  localStorage.setItem('inknotes.places', JSON.stringify(places));
+  remember('inknotes.places', JSON.stringify(places));
 }
 
 let opening = 0;
@@ -490,16 +497,19 @@ async function openNote(id, reload = false) {
     selectedFolder = store.note(id)?.folderId ?? null;
     return renderTree();
   }
-  const strokes = await store.openDrawing(id);
-  const note = store.note(id);
-  if (!note || turn !== opening) return;   // deleted, or another note tapped, while this one loaded
+  let strokes, note;
+  do {
+    await saveNow();                         // (and what was drawn on the last note while this one loaded)
+    strokes = await store.openDrawing(id);
+    note = store.note(id);
+    if (!note || turn !== opening) return;   // deleted, or another note tapped, meanwhile
+  } while (unsaved || saving);
   // Everything switches together from here on, with no waiting in between:
   // saving and syncing take the ink on screen to be currentId's.
-  if (id !== currentId) saveNow();         // ink drawn on the last note while this one loaded
   savePlace();
   currentId = id;
   selectedFolder = note.folderId ?? null;
-  localStorage.setItem('inknotes.current', id);
+  remember('inknotes.current', id);
   document.body.classList.add('has-note');
   $('#title').value = note.title;
   editor.setNote(strokes, note.paper || 'lined', sync.textsFor(id), places[id]);
@@ -533,7 +543,7 @@ $('#paperBtn').addEventListener('click', e => showMenu(e.currentTarget, PAPERS.m
   label, checked: editor.paper === value,
   action: () => {
     editor.setPaper(value);
-    localStorage.setItem('inknotes.paper', value);
+    remember('inknotes.paper', value);
     if (currentId) { store.updateNote(currentId, { paper: value }); sync.noteChanged(currentId); }
   },
 }))));
@@ -749,7 +759,7 @@ $('#menuShade').addEventListener('pointerdown', e => { e.preventDefault(); close
 const isNarrow = () => innerWidth < 900;
 function setSidebar(open) {
   document.body.classList.toggle('sidebar-hidden', !open);
-  localStorage.setItem('inknotes.sidebar', open ? '1' : '0');
+  remember('inknotes.sidebar', open ? '1' : '0');
   setTimeout(() => editor.resize(), 260);
 }
 $('#toggleSidebar').addEventListener('click', () => setSidebar(document.body.classList.contains('sidebar-hidden')));
@@ -777,8 +787,8 @@ for (const [id, name] of [['newFolder', 'folderPlus'], ['newNote', 'compose'], [
   // Open on a wide screen, or whenever there's no note to show yet.
   const startOpen = !(last && store.note(last)) || (localStorage.getItem('inknotes.sidebar') !== '0' && !isNarrow());
   document.body.classList.toggle('sidebar-hidden', !startOpen);
-  if (last && store.note(last)) await openNote(last);
-  else renderTree();
+  if (last && store.note(last)) await openNote(last).catch(err => console.warn('opening', err));
+  if (!currentId) renderTree();
   editor.resize();
 })();
 
@@ -800,11 +810,11 @@ if ('serviceWorker' in navigator && window.isSecureContext && location.hostname 
   let updateReady = false;
   workers.addEventListener('controllerchange', () => {
     if (!hadController) return;
-    if (performance.now() < 8000 && !unsaved && !document.hidden) return location.reload();
+    if (performance.now() < 8000 && !unsaved && !document.hidden) return restart();
     // Downloaded while in use: say so, and switch when tapped or the app is reopened.
     updateReady = true;
     $('#version').textContent = `Version ${APP_VERSION} · Update ready, tap to restart`;
     $('#version').classList.add('ready');
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady && !unsaved) location.reload(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && updateReady && !unsaved) restart(); });
 }

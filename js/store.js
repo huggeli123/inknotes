@@ -23,23 +23,29 @@ function openDB() {
   return dbPromise;
 }
 
-/** Runs fn(object store) in a transaction. Gives the result of the request fn returns (or of each, for a list). */
-async function run(storeName, mode, fn) {
+/**
+ * Runs fn(object store, ...) on one or more stores in a transaction. Gives the
+ * result of the request fn returns (or of each, for a list).
+ */
+async function run(storeNames, mode, fn) {
+  storeNames = [storeNames].flat();
   let tx;
   try {
-    tx = (await openDB()).transaction(storeName, mode);
+    tx = (await openDB()).transaction(storeNames, mode);
   } catch {
     // Safari can drop the connection while the app is in the background. Without a new one nothing would save.
     dbPromise = null;
-    tx = (await openDB()).transaction(storeName, mode);
+    tx = (await openDB()).transaction(storeNames, mode);
   }
   return new Promise((resolve, reject) => {
     let req;
     // Part of a change must never be stored: a note's old pages gone, say, without the new ones.
-    try { req = fn(tx.objectStore(storeName)); } catch (err) { tx.abort(); return reject(err); }
+    try { req = fn(...storeNames.map(name => tx.objectStore(name))); } catch (err) { tx.abort(); return reject(err); }
+    // That's all of it: the app may be closing, and then it's stored only if it doesn't have to wait for this page.
+    if (mode === 'readwrite') tx.commit?.();
     tx.oncomplete = () => resolve(Array.isArray(req) ? req.map(r => r.result) : req?.result);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    // (Not onerror as well: it comes first, when tx.error isn't set yet.)
+    tx.onabort = () => reject(tx.error ?? new DOMException('Nothing was stored.', 'AbortError'));
   });
 }
 
@@ -48,6 +54,9 @@ const put = (s, k, v) => run(s, 'readwrite', st => st.put(v, k));
 /** The keys of all of a note's pages (in keys, a list comes after every number). */
 const pagesOf = id => IDBKeyRange.bound([id], [id, []]);
 const RETRY_MS = 5000;
+
+/** Now, but always after an earlier time (the clock may have been ahead then): the sync server goes by which is later. */
+const later = than => Math.max(Date.now(), (than ?? 0) + 1);
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID()
   : Date.now().toString(36) + Math.random().toString(36).slice(2));
@@ -63,17 +72,28 @@ export class Store {
   notes = [];     // {id, title, folderId, paper, created, modified}
   onLibraryChange = null;   // called when folders or notes change (for syncing)
   onDrawingChange = null;   // called with a note's id when its drawing is saved
-  onDelete = null;          // called with 'notes' or 'folders' and the id of one being deleted
-  onTrouble = null;         // called with the error when saving fails, and null once it works again
+  onDelete = null;          // called with 'notes' or 'folders' and the one being deleted
+  onTrouble = null;         // called when storage fails, with the error and what failed, and with null once it works again
   #saveTimer = 0;
-  #failing = new Set();     // what didn't save: 'library', 'ink'
+  #failing = new Set();     // what doesn't work: 'load', 'library', 'ink'
   #stored = null;           // {id, pages}: the ink storage has for the note being drawn on (see saveDrawing)
   #loaded = false;
 
   async load() {
-    const lib = await get('kv', 'library');
-    if (lib) { this.folders = lib.folders ?? []; this.notes = lib.notes ?? []; }
+    let lib;
+    for (;;) {
+      try { lib = await get('kv', 'library'); break; } catch (err) {
+        this.#report('load', err);
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+    // (With what was made while it couldn't be read.)
+    const early = this.folders.length || this.notes.length;
+    this.folders = [...lib?.folders ?? [], ...this.folders];
+    this.notes = [...lib?.notes ?? [], ...this.notes];
     this.#loaded = true;
+    this.#report('load');
+    if (early) this.saveLibrary();
     navigator.storage?.persist?.();
   }
 
@@ -89,18 +109,19 @@ export class Store {
     if (!this.#loaded) return;
     try {
       await put('kv', 'library', { folders: this.folders, notes: this.notes });
-      this.#saved('library');
+      this.#report('library');
     } catch (err) {
       clearTimeout(this.#saveTimer);
       this.#saveTimer = setTimeout(() => this.flushLibrary().catch(() => {}), RETRY_MS);
-      this.#saved('library', err);
+      this.#report('library', err);
       throw err;
     }
   }
 
-  #saved(what, err = null) {
+  /** Something failed (err), or worked. */
+  #report(what, err = null) {
     if (err) this.#failing.add(what); else if (!this.#failing.delete(what)) return;
-    if (err || !this.#failing.size) this.onTrouble?.(err);
+    if (err || !this.#failing.size) this.onTrouble?.(err, what);
   }
 
   folder(id) { return this.folders.find(f => f.id === id); }
@@ -160,20 +181,23 @@ export class Store {
   }
 
   async deleteNote(id) {
-    this.notes = this.notes.filter(n => n.id !== id);
-    this.onDelete?.('notes', id);
+    const note = this.note(id);
+    if (!note) return;
+    this.notes = this.notes.filter(n => n !== note);
+    this.onDelete?.('notes', note);
     this.saveLibrary();
     if (this.#stored?.id === id) this.#stored = null;
     await run('drawings', 'readwrite', st => { st.delete(id); st.delete(pagesOf(id)); });
-    this.#saved('ink');   // if it was this note's that didn't save, there's nothing left to save
+    this.#report('ink');   // if it was this note's that didn't save, there's nothing left to save
   }
 
   /** Deletes a folder with everything inside it. */
   async deleteFolder(id) {
     for (const sub of this.subfolders(id)) await this.deleteFolder(sub.id);
     for (const note of this.notesIn(id)) await this.deleteNote(note.id);
-    this.folders = this.folders.filter(f => f.id !== id);
-    this.onDelete?.('folders', id);
+    const folder = this.folder(id);
+    this.folders = this.folders.filter(f => f !== folder);
+    if (folder) this.onDelete?.('folders', folder);
     this.saveLibrary();
   }
 
@@ -200,16 +224,17 @@ export class Store {
   }
 
   async saveDrawing(id, strokes) {
-    if (!this.note(id)) return;   // deleted meanwhile
-    this.updateNote(id, { modified: Date.now() });
+    const note = this.note(id);
+    if (!note) return;   // deleted meanwhile
+    this.updateNote(id, { modified: later(note.modified) });
     const done = this.#write(id, strokes);
     this.onDrawingChange?.(id);
     try {
       await done;
-      this.#saved('ink');
+      this.#report('ink');
     } catch (err) {
       this.#stored = null;        // no telling what's there: write it all next time
-      this.#saved('ink', err);
+      this.#report('ink', err);
       throw err;
     }
   }
@@ -243,28 +268,37 @@ export class Store {
     return { app: 'InkNotes', version: 1, exported: Date.now(), folders: this.folders, notes: this.notes, drawings };
   }
 
-  /** Adds a backup's folders and notes (replacing any with the same id). */
+  /** Adds a backup's folders and notes (replacing any with the same id): all of it, or nothing if it fails. */
   async importBackup(data) {
     if (data?.app !== 'InkNotes') throw new Error('This is not an InkNotes backup.');
+    if (!this.#loaded) throw new Error('Your notes are still opening. Try again in a moment.');
     const merge = (list, items) => {
       const byId = new Map(list.map(x => [x.id, x]));
       for (const item of items ?? []) {
         // Going back to an older version of a note is a change made now: the sync server ignores older ones.
-        const newer = byId.get(item.id)?.modified > item.modified;
-        byId.set(item.id, newer ? { ...item, modified: Date.now() } : item);
+        const now = byId.get(item.id);
+        byId.set(item.id, { ...item, ...(now?.modified > item.modified ? { modified: later(now.modified) } : null) });
       }
       return [...byId.values()];
     };
-    this.folders = merge(this.folders, data.folders);
-    this.notes = merge(this.notes, data.notes);
-    // In a folder that isn't here, a note or folder would never be listed.
-    for (const n of this.notes) if (!this.folder(n.folderId)) n.folderId = null;
-    for (const f of this.folders) if (!this.folder(f.parentId)) f.parentId = null;
-    for (const [id, strokes] of Object.entries(data.drawings ?? {})) {
-      this.#stored = null;
-      await this.#write(id, strokes);
-    }
+    const merged = () => {
+      const folders = merge(this.folders, data.folders), notes = merge(this.notes, data.notes);
+      // In a folder that isn't here, a note or folder would never be listed.
+      const known = new Set(folders.map(f => f.id));
+      for (const n of notes) if (!known.has(n.folderId)) n.folderId = null;
+      for (const f of folders) if (!known.has(f.parentId)) f.parentId = null;
+      return { folders, notes };
+    };
     this.#stored = null;
-    await this.flushLibrary();
+    await run(['drawings', 'kv'], 'readwrite', (ink, kv) => {
+      for (const [id, strokes] of Object.entries(data.drawings ?? {})) {
+        ink.delete(id); ink.delete(pagesOf(id));
+        for (const [n, list] of byPage(strokes)) ink.put(packStrokes(list), [id, n]);
+      }
+      return kv.put(merged(), 'library');
+    });
+    this.#stored = null;
+    Object.assign(this, merged());   // (again: the lists may have changed while that was being stored)
+    await this.flushLibrary().catch(() => {});   // what matters is stored, and it tries again by itself
   }
 }

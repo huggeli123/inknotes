@@ -41,7 +41,7 @@ appTest('after a stroke, only its page and its note go up', async t => {
   await until(() => server.sent('/changes').length && server.sent('/ink').length, 'the change sent');
   assert.deepEqual(server.log.map(e => e.path).sort(), ['/api/changes', '/api/notes/a/pages/0/image', '/api/notes/a/pages/0/ink']);
   const { folders, notes, gone } = body(server.sent('/changes')[0]);
-  assert.deepEqual([folders, notes.map(n => Object.keys(n)), notes[0].id, gone], [[], [['id', 'modified']], 'a', { notes: [], folders: [] }]);
+  assert.deepEqual([folders, notes.map(n => Object.keys(n)), notes[0].id, gone], [[], [['id', 'modified']], 'a', { notes: {}, folders: [] }]);
   assert.equal(inkIn(server.sent('/ink')[0]).length, 21);
   await t.launch();
   await sleep(2500);
@@ -128,7 +128,9 @@ appTest('a deletion is told by name, even if the app closes before it is sent', 
   server.clear();
   await t.launch();
   await until(() => server.sent('/changes').length, 'the change sent');
-  assert.deepEqual(body(server.sent('/changes')[0]).gone, { notes: ['b', 'c'], folders: ['f'] });
+  const { notes, folders } = body(server.sent('/changes')[0]).gone;
+  assert.deepEqual([Object.keys(notes).sort(), folders], [['b', 'c'], ['f']]);
+  for (const modified of Object.values(notes)) assert.ok(modified > 1e12, 'with when it last changed');
   server.clear();
   await t.launch();
   await sleep(2000);
@@ -176,7 +178,7 @@ appTest('a note deleted and then restored goes up again', async t => {
   const backup = { app: 'InkNotes', version: 1, folders: [], notes: library.notes.filter(n => n.id === 'a'), drawings: { a: ink('a') } };
   await t.page.click('[data-id=a] .more');
   await t.page.click('#menu button:has-text("Delete Note")');
-  await until(() => server.sent('/changes').some(e => body(e).gone.notes.includes('a')), 'the deletion sent');
+  await until(() => server.sent('/changes').some(e => 'a' in body(e).gone.notes), 'the deletion sent');
   server.clear();
   await t.page.setInputFiles('#restoreInput', { name: 'b.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
   await until(() => server.sent('/changes').length && server.sent('/ink').length === 2, 'the note and its two pages');
@@ -260,4 +262,25 @@ appTest('linking stops when a page fails to download, and sends nothing', async 
   await t.page.click('#newNote');
   await sleep(2500);
   assert.deepEqual(server.log.filter(e => e.method === 'PUT'), []);
+});
+
+appTest('a stroke from the gap above a page is backed up with the page before once its own is emptied', async t => {
+  const pen = (x, y0, y1) => ({ t: 'pen', c: '#000000', w: 3, p: [x, y0, 0.5, x, (y0 + y1) / 2, 0.5, x, y1, 0.5] });
+  const server = await mockServer(t);
+  await seed(t, { notes: [{ id: 'a', ink: [pen(300, 500, 600), pen(400, 1190, 1100), pen(300, 1400, 1450)] }],
+    local: { ...CONNECTED, 'inknotes.tools': { kind: 'eraser', eraserMode: 'stroke' } } });
+  await t.launch();
+  await synced(t);
+  const backup = () => Object.fromEntries(server.sent('/ink').map(e => [e.path.split('/')[5], inkIn(e).map(s => s.p[1])]));
+  assert.deepEqual(backup(), { 0: [500], 1: [1190, 1400] });
+  server.clear();
+  await t.page.evaluate(async () => {
+    const c = document.querySelector('#canvas'), r = c.getBoundingClientRect(), z = r.width / 820;
+    c.dispatchEvent(new WheelEvent('wheel', { deltaY: 1100 * z, clientX: 700, clientY: 500, bubbles: true, cancelable: true }));
+    await sleep(300);
+    await pencil([[r.left + 290 * z, r.top + 325 * z], [r.left + 310 * z, r.top + 325 * z]]);
+  });
+  await until(() => server.log.some(e => e.method === 'DELETE'), 'page 2 deleted');
+  assert.deepEqual(backup(), { 0: [500, 1190] });
+  assert.deepEqual(server.log.filter(e => e.method === 'DELETE').map(e => e.path), ['/api/notes/a/pages/1']);
 });

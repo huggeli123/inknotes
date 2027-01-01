@@ -46,7 +46,7 @@ test('a new version is downloaded once and restarts the app once', async () => {
   } finally { await t.close(); app.close(); }
 });
 
-test('the app starts and syncs its page pictures with no connection to its server', async () => {
+test('with no connection the app starts, background worker included', async () => {
   const app = await serveApp();
   const t = await device({ origin: app.origin });
   try {
@@ -58,9 +58,11 @@ test('the app starts and syncs its page pictures with no connection to its serve
     await t.launch();
     const made = await t.page.evaluate(async () => {
       const { pageFiles } = await import('./js/page-files.js');
+      let onPage = 0;
+      HTMLCanvasElement.prototype.toBlob = (done, type) => { onPage++; done(new Blob([], { type })); };
       const { png } = await pageFiles({ strokes: [], own: [], paper: 'lined', index: 0, scale: 1, texts: null });
-      return [png.type, performance.getEntriesByType('resource').some(e => e.name.endsWith('page-worker.js'))];
+      return [png.type, onPage];
     });
-    assert.deepEqual(made, ['image/png', true]);
+    assert.deepEqual(made, ['image/png', 0]);
   } finally { await t.close(); app.close(); }
 });

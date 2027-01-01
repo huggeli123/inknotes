@@ -353,3 +353,38 @@ appTest('a very long stroke can be erased', async t => {
   await t.page.evaluate(() => pencil([[700, 500], [720, 500]]));
   await until(async () => await inkCount(t) > 1, 'the stroke cut');
 });
+
+appTest('holding the eraser still gives the stroke back, in storage too', async t => {
+  const pen = y => ({ t: 'pen', c: '#000000', w: 3, p: [300, y, 0.5, 340, y, 0.5] });
+  await seed(t, { notes: [{ id: 'a', ink: [pen(300), pen(400), pen(600)] }], local: { 'inknotes.tools': { kind: 'eraser', eraserMode: 'stroke' } } });
+  await t.launch();
+  await t.page.evaluate(async () => {
+    const r = document.querySelector('#canvas').getBoundingClientRect(), z = r.width / 820, x = r.left + 320 * z;
+    await pencil([[x, r.top + 280 * z], [x, r.top + 320 * z]]);      // erases the first: it's saved 0.4 s from now
+    await sleep(100);
+    pointer('down', 7, x, r.top + 400 * z); await sleep(700); pointer('up', 7, x, r.top + 400 * z);
+  });
+  assert.ok(await t.page.isVisible('#ring'));
+  await sleep(1000);
+  assert.deepEqual((await stored(t)).ink('a').map(s => s.p[1]), [400, 600]);
+});
+
+for (const [what, act] of Object.entries({
+  undo: () => document.querySelector('#undo').click(),
+  'changing tool': () => document.querySelector('[data-tool=pen]').click(),
+})) {
+  appTest(`${what} while a selection is being dragged puts it back`, async t => {
+    await seed(t, { notes: [{ id: 'a' }] });
+    await t.launch();
+    await t.page.evaluate(async () => { await line(900, 400); await line(900, 600); await sleep(300); });
+    await t.page.click('[data-tool=lasso]');
+    await t.page.evaluate(async act => {
+      await pencil([[860, 360], [1010, 360], [1010, 440], [860, 440], [860, 360]]);
+      pointer('down', 5, 930, 400); pointer('move', 5, 950, 450); await frame(); await frame();
+      (0, eval)(`(${act})`)();
+      pointer('move', 5, 960, 460); await frame(); await frame(); pointer('up', 5, 960, 460); await sleep(700);
+    }, String(act));
+    await assertSameAsFresh(t, `after ${what}`);
+    assert.equal((await stored(t)).ink('a').length, what === 'undo' ? 1 : 2);
+  });
+}

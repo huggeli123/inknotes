@@ -10,8 +10,9 @@
 //
 // Several devices can send notes here, each knowing only some of them. They
 // send what changed (/api/changes), naming what they deleted; nothing is
-// deleted for being absent. A note's `modified` time says which device changed
-// it last: pages from a device with an older copy are refused.
+// deleted for being absent. Times say which device changed something last: a
+// page is refused if its ink is older than what's here, and a deleted note
+// stays if another device has changed it since.
 //
 // Keys: the first app to call /api/claim with a key of its own becomes the
 // owner; the app API then needs that key. Another device (or a fresh install)
@@ -59,7 +60,7 @@ export class Notes extends DurableObject {
     for (const q of [
       'CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)',
       'CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, name TEXT, parent TEXT)',
-      // pending: created by Claude, not yet seen in the app's list.
+      // pending: created by Claude, not yet seen in the app's list. (pages isn't used any more: the pages table tells.)
       `CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT, folder TEXT, paper TEXT,
         modified INTEGER, pages INTEGER DEFAULT 0, pending INTEGER DEFAULT 0)`,
       // bottom: lowest ink on the page, in page units from the page's top.
@@ -67,6 +68,10 @@ export class Notes extends DurableObject {
         updated INTEGER, PRIMARY KEY (note, n))`,
       `CREATE TABLE IF NOT EXISTS texts (id TEXT PRIMARY KEY, note TEXT, page INTEGER, x REAL, y REAL,
         w REAL, size REAL, text TEXT, created INTEGER)`,
+      // When each page's ink last changed, on the device it came from. Kept when a page
+      // is emptied (gone), so that an older copy of it on another device doesn't come back.
+      `CREATE TABLE IF NOT EXISTS times (note TEXT, n INTEGER, modified INTEGER, gone INTEGER DEFAULT 0,
+        PRIMARY KEY (note, n)) WITHOUT ROWID`,
     ]) this.sql.exec(q);
     // Added later: the text's look (JSON), and its height as the app measured it.
     for (const col of ['style TEXT', 'h REAL']) {
@@ -155,7 +160,8 @@ export class Notes extends DurableObject {
     if (path === '/api/library' && m === 'GET') {
       return Response.json({
         folders: this.sql.exec('SELECT id, name, parent AS parentId FROM folders').toArray(),
-        notes: this.sql.exec('SELECT id, title, folder AS folderId, paper, modified, pages FROM notes WHERE pending = 0').toArray(),
+        notes: this.sql.exec(`SELECT id, title, folder AS folderId, paper, modified,
+          (SELECT COALESCE(MAX(n) + 1, 0) FROM pages WHERE note = notes.id) AS pages FROM notes WHERE pending = 0`).toArray(),
       });
     }
 
@@ -182,45 +188,63 @@ export class Notes extends DurableObject {
       return Response.json({ ok: true });
     }
 
-    const page = path.match(/^\/api\/notes\/([\w-]+)\/pages\/(\d+)\/(image|ink)$/);
-    if (page && m === 'GET') {
-      const [, note, n, kind] = page;
-      const row = this.sql.exec(`SELECT ${kind === 'image' ? 'png' : 'ink'} AS b FROM pages WHERE note = ? AND n = ?`, note, +n).toArray()[0];
-      if (!row?.b) return new Response(null, { status: 404 });
-      return new Response(row.b, { headers: { 'Content-Type': kind === 'image' ? 'image/png' : 'application/octet-stream' } });
-    }
-    if (page && m === 'PUT') {
-      const [, note, n, kind] = page;
-      const body = new Uint8Array(await req.arrayBuffer());
-      if (body.length > 1.8e6) return Response.json({ error: 'too big' }, { status: 413 });
-      const mine = req.headers.get('x-modified'), row = this.#noteRow(note);
-      if (mine && row && !row.pending && row.modified > +mine) return Response.json({ error: 'changed since on another device' }, { status: 409 });
-      this.sql.exec('INSERT OR IGNORE INTO pages (note, n, updated) VALUES (?, ?, ?)', note, +n, Date.now());
-      if (kind === 'image') {
-        const bottom = +(req.headers.get('x-bottom') || 0);
-        this.sql.exec('UPDATE pages SET png = ?, bottom = ?, updated = ? WHERE note = ? AND n = ?', body, bottom, Date.now(), note, +n);
-      } else {
-        this.sql.exec('UPDATE pages SET ink = ? WHERE note = ? AND n = ?', body, note, +n);
-      }
-      return Response.json({ ok: true });
-    }
+    const page = path.match(/^\/api\/notes\/([\w-]+)\/pages\/(\d+)(?:\/(image|ink))?$/);
+    if (page) return await this.#page(req, page[1], +page[2], page[3]);
 
     return Response.json({ error: 'not found' }, { status: 404 });
+  }
+
+  /** One page of a note: its image, its ink, or (to delete it) the page itself. */
+  async #page(req, note, n, kind) {
+    const body = req.method === 'PUT' && kind ? new Uint8Array(await req.arrayBuffer()) : null;
+    const time = this.sql.exec('SELECT modified FROM times WHERE note = ? AND n = ?', note, n).toArray()[0]?.modified;
+    if (req.method === 'GET' && kind) {
+      const row = this.sql.exec(`SELECT ${kind === 'image' ? 'png' : 'ink'} AS b FROM pages WHERE note = ? AND n = ?`, note, n).toArray()[0];
+      if (!row?.b) return new Response(null, { status: 404 });
+      return new Response(row.b, { headers: { 'Content-Type': kind === 'image' ? 'image/png' : 'application/octet-stream', 'X-Modified': String(time ?? 0) } });
+    }
+
+    // When this page's ink last changed on that device. Version 23 and older don't say: they send it right after.
+    const mine = +(req.headers.get('x-modified') ?? Date.now());
+    if (!body && (req.method !== 'DELETE' || kind)) return Response.json({ error: 'not found' }, { status: 404 });
+    if (time > mine) return Response.json({ error: 'changed since on another device' }, { status: 409 });
+    const stamp = gone => this.sql.exec('INSERT OR REPLACE INTO times (note, n, modified, gone) VALUES (?, ?, ?, ?)', note, n, mine, gone);
+    if (!body) {
+      this.sql.exec('DELETE FROM pages WHERE note = ? AND n = ?', note, n);
+      stamp(1);
+      return Response.json({ ok: true });
+    }
+    // (Before the size is checked: a page that's too big isn't one to ask for again.)
+    this.sql.exec('INSERT OR IGNORE INTO pages (note, n) VALUES (?, ?)', note, n);
+    if (body.length > 1.8e6) return Response.json({ error: 'too big' }, { status: 413 });
+    if (kind === 'image') {
+      const bottom = +(req.headers.get('x-bottom') || 0);
+      this.sql.exec('UPDATE pages SET png = ?, bottom = ?, updated = ? WHERE note = ? AND n = ?', body, bottom, Date.now(), note, n);
+    } else {
+      this.sql.exec('UPDATE pages SET ink = ? WHERE note = ? AND n = ?', body, note, n);
+      stamp(0);
+    }
+    return Response.json({ ok: true });
   }
 
   #noteRow(id) { return this.sql.exec('SELECT * FROM notes WHERE id = ?', id).toArray()[0]; }
 
   /**
    * Takes in a device's changes to the folder and note list: {folders, notes}
-   * with the fields that changed, and gone: {folders, notes}, the ids deleted.
+   * with the fields that changed, and gone: the ids of the folders deleted, and
+   * {id: when that device's copy last changed} for the notes.
    * Returns the ids it needs sent again whole: a change to something that isn't
-   * here (another device deleted it), or a note without all its pages.
+   * here (another device deleted it), or a note without all the pages it says it has.
    * Writes only rows that differ: there's a daily allowance of writes.
    */
   #change({ folders = [], notes = [], gone = {} }) {
     const need = { folders: [], notes: [] };
     const has = (item, ...fields) => fields.every(f => item[f] !== undefined);
-    for (const id of gone.notes ?? []) this.#forget(id);
+    for (const [id, modified] of Object.entries(gone.notes ?? {})) {
+      // Changed since on another device: whoever deleted it hasn't seen that. (Pending: Claude made it, with this clock.)
+      const row = this.#noteRow(id);
+      if (!row || row.pending || row.modified <= modified) this.#forget(id);
+    }
     for (const id of gone.folders ?? []) {
       this.sql.exec('DELETE FROM folders WHERE id = ?', id);
       // What another device put in it stays.
@@ -247,16 +271,17 @@ export class Notes extends DurableObject {
         folder: has(n, 'folderId') ? n.folderId : old.folder,
         paper: has(n, 'paper') ? n.paper : old.paper,
         modified: Math.max(modified, last),
-        pages: (stale ? null : n.pages) ?? old?.pages ?? 0,
         pending: 0,
       };
       if (!old || Object.keys(next).some(k => next[k] !== old[k])) {
-        this.sql.exec(`INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?, ?, ?, ?, ?, ?, ?)
+        this.sql.exec(`INSERT INTO notes (id, title, folder, paper, modified, pending) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT (id) DO UPDATE SET title = excluded.title, folder = excluded.folder, paper = excluded.paper,
-          modified = excluded.modified, pages = excluded.pages, pending = excluded.pending`, n.id, ...Object.values(next));
+          modified = excluded.modified, pending = excluded.pending`, n.id, ...Object.values(next));
       }
-      if (old && next.pages < old.pages) this.sql.exec('DELETE FROM pages WHERE note = ? AND n >= ?', n.id, next.pages);
-      if (!old && this.sql.exec('SELECT COUNT(*) AS c FROM pages WHERE note = ? AND n < ?', n.id, next.pages).one().c < next.pages) need.notes.push(n.id);
+      // (Pages another device emptied count as being here.)
+      const here = n.pages && this.sql.exec(`SELECT COUNT(*) AS c FROM (SELECT n FROM pages WHERE note = ?1 AND n < ?2
+        UNION SELECT n FROM times WHERE note = ?1 AND n < ?2)`, n.id, n.pages).one().c;
+      if (here < n.pages) need.notes.push(n.id);
     }
     return need;
   }
@@ -264,6 +289,7 @@ export class Notes extends DurableObject {
   #forget(id) {
     this.sql.exec('DELETE FROM notes WHERE id = ?', id);
     this.sql.exec('DELETE FROM pages WHERE note = ?', id);
+    this.sql.exec('DELETE FROM times WHERE note = ?', id);
     this.sql.exec('DELETE FROM texts WHERE note = ?', id);
   }
 
@@ -338,10 +364,10 @@ export class Notes extends DurableObject {
   }
 
   #pageCount(id) {
-    const n = this.#note(id).pages || 0;
+    this.#note(id);   // (throws if it isn't there)
     const p = this.sql.exec('SELECT MAX(n) AS m FROM pages WHERE note = ?', id).toArray()[0]?.m;
     const t = this.sql.exec('SELECT MAX(page) AS m FROM texts WHERE note = ?', id).toArray()[0]?.m;
-    return Math.max(n, (p ?? -1) + 1, (t ?? -1) + 1, 1);
+    return Math.max((p ?? -1) + 1, (t ?? -1) + 1, 1);
   }
 
   /** Lowest point used on a page (ink or text), in page units. */
@@ -442,7 +468,7 @@ export class Notes extends DurableObject {
       }
       const id = crypto.randomUUID();
       const t = String(title || 'New note');
-      this.sql.exec('INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?, ?, ?, ?, ?, 1, 1)',
+      this.sql.exec('INSERT INTO notes (id, title, folder, paper, modified, pending) VALUES (?, ?, ?, ?, ?, 1)',
         id, t, folder_id ?? null, 'lined', Date.now());
       this.#broadcast({ type: 'created', note: { id, title: t, folder: folder_id ?? null } });
       return text(`Created note "${t}" with id ${id}. Add text to it with add_text.`);
@@ -596,6 +622,7 @@ function corsHeaders(req) {
     'Access-Control-Allow-Origin': APP_ORIGINS.includes(origin) ? origin : APP_ORIGINS[0],
     'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Bottom, X-Modified',
+    'Access-Control-Expose-Headers': 'X-Modified',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };

@@ -520,6 +520,7 @@ export class Editor {
   get canRedo() { return this.redoStack.length > 0; }
 
   undo() {
+    this.#stopPen();
     if (!this.undoStack.length) return;
     const before = this.strokes;
     this.redoStack.push(before);
@@ -530,6 +531,7 @@ export class Editor {
   }
 
   redo() {
+    this.#stopPen();
     if (!this.redoStack.length) return;
     const before = this.strokes;
     this.undoStack.push(before);
@@ -824,6 +826,15 @@ export class Editor {
     this.onRing?.(pen.sx, pen.sy);
   }
 
+  /** The strokes are about to change under a Pencil that's moving or erasing some: it stops, and lets go of them. */
+  #stopPen() {
+    const pen = this.pen;
+    if (!pen || pen.cancelled || (pen.mode !== 'move' && pen.mode !== 'erase')) return;
+    clearTimeout(this.holdTimer); this.holdTimer = 0;
+    pen.cancelled = true;
+    this.#takeBack(pen);
+  }
+
   /** Undoes what the Pencil's touch did so far. */
   #takeBack(pen) {
     const now = this.strokes;
@@ -832,6 +843,7 @@ export class Editor {
     this.#clearLive();
     if (this.moving) { this.moving = false; this.#renderRect(rectOf(this.sel.box)); }
     this.#renderChange(now);
+    if (now !== this.strokes) this.onChange?.();   // what was half erased may have been saved by now
   }
 
   // ----- eraser -----
@@ -1031,12 +1043,14 @@ export class Editor {
   }
 
   clearSelection() {
+    if (this.moving) this.#stopPen();
     if (!this.sel) return;
     this.sel = null;
     this.#drawSelection();
   }
 
   deleteSelection() {
+    this.#stopPen();
     if (!this.sel) return;
     const before = this.strokes;
     this.strokes = this.strokes.filter(s => !this.sel.set.has(s));
@@ -1046,6 +1060,7 @@ export class Editor {
   }
 
   duplicateSelection() {
+    this.#stopPen();
     if (!this.sel) return;
     const before = this.strokes;
     const d = 20;

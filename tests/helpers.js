@@ -7,12 +7,12 @@
 
 const { chromium } = require('playwright');
 const { test, after } = require('node:test');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const http = require('node:http'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 
 const ROOT = path.resolve(process.env.APP_ROOT ?? path.join(__dirname, '..'));
-const SERVER = path.join(__dirname, '../server');
+const SERVER = path.join(ROOT, 'server');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -201,6 +201,7 @@ const inkIn = entry => JSON.parse(entry.body[0] === 0x1f ? require('node:zlib').
 // ----- the real sync server, run locally -----
 
 async function syncServer() {
+  execFileSync(process.execPath, ['build-app.mjs'], { cwd: SERVER });   // the app as it is now
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inknotes-'));
   const port = await new Promise(r => { const s = http.createServer().listen(0, () => { const { port } = s.address(); s.close(() => r(port)); }); });
   const child = spawn(process.execPath, [path.join(SERVER, 'node_modules/wrangler/bin/wrangler.js'), 'dev', '--local', '--ip', '127.0.0.1',
