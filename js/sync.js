@@ -70,8 +70,12 @@ export class Sync {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `The server answered ${res.status}.`);
+    // Syncing stays off (no mcp) until every note is here: sending this device's
+    // shorter list before that, or after a failed download, would delete the others.
+    const before = this.config;
+    this.config = { key: data.key };
+    try { await this.restore(); } catch (err) { this.config = before; throw err; }
     this.config = { key: data.key, mcp: data.mcp };
-    await this.restore();          // first: sending the note list before would delete the others
     save(CONFIG, this.config);
     this.start();
   }
@@ -88,6 +92,9 @@ export class Sync {
       for (let p = 0; p < (n.pages || 1); p++) {
         const res = await fetch(`${SERVER}/api/notes/${n.id}/pages/${p}/ink`, { headers: { Authorization: `Bearer ${this.config.key}` } });
         if (res.ok) strokes.push(...JSON.parse(await gunzip(await res.blob())));
+        // 404: nothing on that page. Anything else must stop here: a note taken
+        // without one of its pages would then replace the whole one on the server.
+        else if (res.status !== 404) throw new Error(`Couldn't download "${n.title}" (${res.status}). Show a new code and try again.`);
       }
       drawings[n.id] = strokes;
     }
@@ -102,7 +109,8 @@ export class Sync {
     this.started = true;
     this.#socket();
     this.dirtyLibrary = true;
-    for (const n of this.store.notes) this.dirtyNotes.add(n.id);   // anything not sent yet goes now
+    // Anything not sent yet goes now.
+    for (const n of this.store.notes) if (this.sent[n.id]?.state !== this.#stateOf(n)) this.dirtyNotes.add(n.id);
     this.#pump();
     addEventListener('online', () => { this.#socket(); this.#pump(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { this.#socket(); this.#pump(); } });
@@ -135,14 +143,22 @@ export class Sync {
     try {
       while (this.dirtyNotes.size || this.dirtyLibrary) {
         this.onStatus?.('Syncing…');
+        let failed = null;
         for (const id of [...this.dirtyNotes]) {
-          await this.#sendNote(id);
-          this.dirtyNotes.delete(id);
+          this.dirtyNotes.delete(id);   // before sending: a change during the upload marks it again
+          try {
+            await this.#sendNote(id);
+          } catch (err) {
+            this.dirtyNotes.add(id);
+            if (!err.status) throw err;   // no connection
+            failed = err;                 // the server refused this one: the others still go
+          }
         }
         if (this.dirtyLibrary) {
           this.dirtyLibrary = false;
           await this.#sendLibrary().catch(err => { this.dirtyLibrary = true; throw err; });
         }
+        if (failed) throw failed;
       }
       this.retry = 0;
       this.onStatus?.(this.socketOpen ? 'Synced with Claude' : 'Synced');
@@ -161,24 +177,38 @@ export class Sync {
     const res = await fetch(SERVER + path, {
       ...init, headers: { Authorization: `Bearer ${this.config.key}`, ...init.headers },
     });
-    if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status}`), { status: res.status });
     return res;
   }
 
-  #sendLibrary() {
-    const body = {
+  async #sendLibrary() {
+    // The server drops the pages of deleted notes, so if one comes back (from a backup) it has to go up again.
+    for (const id of Object.keys(this.sent)) if (!this.store.note(id)) delete this.sent[id];
+    save(SENT, this.sent);
+    const body = JSON.stringify({
       folders: this.store.folders.map(({ id, name, parentId }) => ({ id, name, parentId })),
       notes: this.store.notes.map(({ id, title, folderId, paper, modified }) => ({
         id, title, folderId, paper, modified, pages: this.sent[id]?.pages,
       })),
-    };
-    return this.#request('/api/library', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    });
+    if (body === this.sentLibrary) return;   // e.g. only a folder opened or closed
+    await this.#request('/api/library', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body });
+    this.sentLibrary = body;
+  }
+
+  /** Changes whenever a note's ink, text or paper does: tells at launch, without reading the ink, if it was sent. */
+  #stateOf(note) { return `${note.modified}.${signature([], this.textsFor(note.id), note.paper)}`; }
+
+  /** Sends part of a page. One the server finds too big is left out: trying it again won't help. */
+  async #sendPage(path, init) {
+    await this.#request(path, { method: 'PUT', ...init }).catch(err => { if (err.status !== 413) throw err; console.warn('sync', err); });
   }
 
   /** Sends the pages of a note that changed since they were last sent. */
   async #sendNote(id) {
     const note = this.store.note(id);
     if (!note) return;
+    const state = this.#stateOf(note);   // before reading the ink, so a change after that counts as not sent
     const strokes = this.strokesOf(id) ?? unpackStrokes(await this.store.loadDrawing(id));
     const texts = this.textsFor(id);
     await ensureMath(texts);   // LaTeX must be ready before the page is drawn
@@ -190,12 +220,14 @@ export class Sync {
       const textsOnPage = texts.filter(t => t.page === n);
       const sig = signature(onPage, textsOnPage, note.paper);
       if (sent.sigs[n] === sig) continue;
-      const png = await new Promise(r => renderPageImage(strokes, texts, note.paper, n, IMAGE_SCALE).toBlob(r, 'image/png'));
+      const canvas = renderPageImage(strokes, texts, note.paper, n, IMAGE_SCALE);
+      const png = await new Promise(r => canvas.toBlob(r, 'image/png'));
+      canvas.width = canvas.height = 0;   // frees its memory now, not whenever Safari gets to it
       const lowest = onPage.reduce((y, s) => Math.max(y, Math.min(s.b[3], bottom) - top), 0);
-      await this.#request(`/api/notes/${id}/pages/${n}/image`, { method: 'PUT', headers: { 'X-Bottom': String(Math.round(lowest)) }, body: png });
+      await this.#sendPage(`/api/notes/${id}/pages/${n}/image`, { headers: { 'X-Bottom': String(Math.round(lowest)) }, body: png });
       // The ink starting on this page, as a backup.
       const ink = await gzip(JSON.stringify(packStrokes(onPage.filter(s => s.p[1] >= top - 28 && s.p[1] < bottom))));
-      await this.#request(`/api/notes/${id}/pages/${n}/ink`, { method: 'PUT', body: ink });
+      await this.#sendPage(`/api/notes/${id}/pages/${n}/ink`, { body: ink });
       sent.sigs[n] = sig;
       save(SENT, this.sent);
     }
@@ -206,12 +238,13 @@ export class Sync {
     const known = sent.h ??= {};
     for (const t of texts) {
       const h = Math.round(textHeight(t));
-      if (known[t.id] !== h) heights[t.id] = known[t.id] = h;
+      if (known[t.id] !== h) heights[t.id] = h;
     }
     if (Object.keys(heights).length) {
       await this.#request('/api/texts/heights', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(heights) });
-      save(SENT, this.sent);
+      Object.assign(known, heights);
     }
+    sent.state = state;
     save(SENT, this.sent);
   }
 

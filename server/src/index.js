@@ -157,13 +157,20 @@ export class Notes extends DurableObject {
 
     if (path === '/api/library' && m === 'PUT') {
       const { folders = [], notes = [] } = await req.json();
-      this.sql.exec('DELETE FROM folders');
-      for (const f of folders) this.sql.exec('INSERT INTO folders VALUES (?, ?, ?)', f.id, f.name, f.parentId ?? null);
+      // The app sends the whole list after every change. Only what differs is written:
+      // a row per note each time would soon use up the day's allowance of writes.
+      const rows = folders.map(f => ({ id: f.id, name: f.name, parent: f.parentId ?? null }));
+      if (JSON.stringify(rows) !== JSON.stringify(this.sql.exec('SELECT id, name, parent FROM folders ORDER BY rowid').toArray())) {
+        this.sql.exec('DELETE FROM folders');
+        for (const f of rows) this.sql.exec('INSERT INTO folders VALUES (?, ?, ?)', f.id, f.name, f.parent);
+      }
       const ids = new Set(notes.map(n => n.id));
       for (const n of notes) {
-        this.sql.exec(`INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?, ?, ?, ?, ?, ?, 0)
+        this.sql.exec(`INSERT INTO notes (id, title, folder, paper, modified, pages, pending) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
           ON CONFLICT (id) DO UPDATE SET title = excluded.title, folder = excluded.folder, paper = excluded.paper,
-          modified = excluded.modified, pages = COALESCE(?, notes.pages), pending = 0`,
+          modified = excluded.modified, pages = COALESCE(?7, notes.pages), pending = 0
+          WHERE (notes.title, notes.folder, notes.paper, notes.modified, notes.pages, notes.pending)
+            IS NOT (excluded.title, excluded.folder, excluded.paper, excluded.modified, COALESCE(?7, notes.pages), 0)`,
           n.id, n.title, n.folderId ?? null, n.paper ?? 'lined', n.modified ?? 0, n.pages ?? 0, n.pages ?? null);
         if (n.pages != null) this.sql.exec('DELETE FROM pages WHERE note = ? AND n >= ?', n.id, n.pages);
       }
@@ -366,7 +373,7 @@ export class Notes extends DurableObject {
       const left = clampNum(x, 0, PAGE_W - 40) ?? t.x;
       const w = clampNum(args.width, 40, PAGE_W - left - 10) ?? Math.min(t.w, PAGE_W - left - 10);
       this.sql.exec('UPDATE texts SET text = ?, page = ?, x = ?, y = ?, w = ?, size = ?, style = ?, h = NULL WHERE id = ?',
-        body ?? t.text, page ? page - 1 : t.page, left, y ?? t.y, w, style.size ?? t.size, JSON.stringify(style), text_id);
+        body ?? t.text, page ? page - 1 : t.page, left, y ?? t.y, w, args.size === null ? TEXT_SIZE : style.size ?? t.size, JSON.stringify(style), text_id);
       this.#textsChanged(t.note);
       return text(`Changed text ${text_id}.`);
     },

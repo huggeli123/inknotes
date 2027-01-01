@@ -2,11 +2,14 @@
 
 const enc = new TextEncoder();
 
-export async function canvasesToPdf(canvases) {
+/** render(i) draws page i as a canvas. One at a time, as each takes 15 MB and Safari limits how much canvases may use. */
+export async function pagesToPdf(pages, render) {
   const images = [];
-  for (const c of canvases) {
+  for (let i = 0; i < pages; i++) {
+    const c = render(i);
     const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
     images.push({ bytes: new Uint8Array(await blob.arrayBuffer()), w: c.width, h: c.height });
+    c.width = c.height = 0;   // frees its memory now, not whenever Safari gets to it
   }
 
   const parts = [];

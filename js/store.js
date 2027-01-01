@@ -10,16 +10,22 @@ function openDB() {
       req.result.createObjectStore('kv');
       req.result.createObjectStore('drawings');
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => { req.result.onclose = () => { dbPromise = null; }; resolve(req.result); };
+    req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
 }
 
 async function run(storeName, mode, fn) {
-  const db = await openDB();
+  let tx;
+  try {
+    tx = (await openDB()).transaction(storeName, mode);
+  } catch {
+    // Safari can drop the connection while the app is in the background. Without a new one nothing would save.
+    dbPromise = null;
+    tx = (await openDB()).transaction(storeName, mode);
+  }
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, mode);
     const req = fn(tx.objectStore(storeName));
     tx.oncomplete = () => resolve(req?.result);
     tx.onerror = () => reject(tx.error);
@@ -47,10 +53,12 @@ export class Store {
   onLibraryChange = null;   // called when folders or notes change (for syncing)
   onDrawingChange = null;   // called with a note's id when its drawing is saved
   #saveTimer = 0;
+  #loaded = false;
 
   async load() {
     const lib = await get('kv', 'library');
     if (lib) { this.folders = lib.folders ?? []; this.notes = lib.notes ?? []; }
+    this.#loaded = true;
     navigator.storage?.persist?.();
   }
 
@@ -60,9 +68,11 @@ export class Store {
     clearTimeout(this.#saveTimer);
     this.#saveTimer = setTimeout(() => this.flushLibrary(), 150);
   }
-  flushLibrary() {
+  async flushLibrary() {
     clearTimeout(this.#saveTimer);
-    return put('kv', 'library', { folders: this.folders, notes: this.notes });
+    // Left during launch: the lists are still empty, and saving them would erase every note.
+    if (!this.#loaded) return;
+    await put('kv', 'library', { folders: this.folders, notes: this.notes });
   }
 
   folder(id) { return this.folders.find(f => f.id === id); }
@@ -136,7 +146,8 @@ export class Store {
   }
 
   async loadDrawing(id) { return (await get('drawings', id)) ?? []; }
-  saveDrawing(id, strokes) {
+  async saveDrawing(id, strokes) {
+    if (!this.note(id)) return;   // deleted meanwhile
     this.updateNote(id, { modified: Date.now() });
     const done = put('drawings', id, strokes);
     this.onDrawingChange?.(id);

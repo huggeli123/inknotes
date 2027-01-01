@@ -1,6 +1,6 @@
 import { Store } from './store.js';
-import { Editor, packStrokes, unpackStrokes } from './editor.js';
-import { canvasesToPdf } from './pdf.js';
+import { Editor, packStrokes, unpackStrokes, renderPageImage } from './editor.js';
+import { pagesToPdf } from './pdf.js';
 import { Sync, HOME } from './sync.js';
 
 // ---------- icons (Lucide-style outlines) ----------
@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 const $ = sel => document.querySelector(sel);
 
 // Shown at the bottom of the sidebar. Keep in step with VERSION in sw.js.
-const APP_VERSION = 22;
+const APP_VERSION = 23;
 $('#version').textContent = `Version ${APP_VERSION}`;
 $('#version').addEventListener('click', async () => {
   if (!$('#version').classList.contains('ready')) return;
@@ -96,6 +96,8 @@ const fingerDraws = new URLSearchParams(location.search).has('finger');
 let currentId = null;
 let selectedFolder = null;      // where new notes and folders go
 let saveTimer = 0;
+let unsaved = false;            // the open note has ink that isn't in storage yet
+let saving = Promise.resolve(); // the save under way, or the last one
 
 const editor = new Editor($('#canvas'), {
   fingerDraws,
@@ -179,15 +181,24 @@ function showClaudePanel() {
 }
 
 function scheduleSave() {
+  unsaved = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveNow, 400);
 }
-async function saveNow() {
+/** Saves the open note if it changed (only looking at a note must not mark it as changed). */
+function saveNow() {
   clearTimeout(saveTimer);
   saveTimer = 0;
-  if (!currentId) return;
-  await store.saveDrawing(currentId, packStrokes(editor.strokes));
-  renderTree();
+  if (currentId && unsaved) {
+    const id = currentId;
+    unsaved = false;
+    saving = store.saveDrawing(id, packStrokes(editor.strokes)).then(renderTree, err => {
+      saving = Promise.resolve();
+      if (id === currentId) unsaved = true;   // try again next time
+      throw err;
+    });
+  }
+  return saving;
 }
 
 // ---------- sidebar ----------
@@ -208,14 +219,18 @@ function folderRow(f, depth) {
 }
 const currentIn = folderId => currentId && (store.note(currentId)?.folderId ?? null) === folderId;
 
+// Made once: toLocaleString makes a new one for every date, which took most of the time of drawing the list.
+const dateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
 function noteRow(n, depth) {
-  const date = new Date(n.modified).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).replace(',', ' at');
+  const date = dateFormat.format(n.modified).replace(',', ' at');
   return `<div class="row note ${n.id === currentId ? 'selected' : ''}" draggable="true"
       data-kind="note" data-id="${n.id}" style="--depth:${depth}">
       <div class="text"><span class="name">${esc(n.title)}</span><span class="date">${date}</span></div>
       <button class="more" data-act="more" aria-label="More">${icon('more')}</button></div>`;
 }
 
+let treeHtml = null;
 function renderTree() {
   let html = '';
   for (const f of store.subfolders(null)) html += folderRow(f, 0);
@@ -225,7 +240,8 @@ function renderTree() {
   if (!store.notes.length && !store.folders.length) {
     html += '<p class="hint">Tap the pencil-and-square button to make your first note.</p>';
   }
-  $('#tree').innerHTML = html;
+  // Runs after every save, mostly with nothing new to show.
+  if (html !== treeHtml) $('#tree').innerHTML = treeHtml = html;
 }
 
 $('#tree').addEventListener('click', e => {
@@ -329,7 +345,7 @@ function showRowMenu(row, kind, id) {
         const hadCurrent = current && isInside(current.folderId ?? null, id);
         await store.deleteFolder(id);
         if (hadCurrent) closeNote();
-        if (selectedFolder === id) selectedFolder = null;
+        if (!store.folder(selectedFolder)) selectedFolder = null;   // it was this one, or one inside it
         renderTree();
       } },
     ]);
@@ -367,6 +383,7 @@ async function newNote(folderId = selectedFolder) {
   await saveNow();
   const paper = localStorage.getItem('inknotes.paper') || 'lined';
   const note = store.createNote(folderId, paper);
+  sync.noteChanged(note.id);
   if (folderId) store.folder(folderId).expanded = true;
   selectedFolder = folderId;
   await openNote(note.id);
@@ -449,22 +466,33 @@ async function restartIntoUpdate(latest) {
 }
 
 // ---------- notes ----------
-async function openNote(id) {
-  if (currentId && currentId !== id) await saveNow();
+let opening = 0;
+async function openNote(id, reload = false) {
+  const turn = ++opening;
+  await saveNow();
+  if (id === currentId && !reload) {       // open already: keep its undo history and place
+    selectedFolder = store.note(id)?.folderId ?? null;
+    return renderTree();
+  }
+  const strokes = unpackStrokes(await store.loadDrawing(id));
   const note = store.note(id);
-  if (!note) return;
+  if (!note || turn !== opening) return;   // deleted, or another note tapped, while this one loaded
+  // Everything switches together from here on, with no waiting in between:
+  // saving and syncing take the ink on screen to be currentId's.
+  if (id !== currentId) saveNow();         // ink drawn on the last note while this one loaded
   currentId = id;
   selectedFolder = note.folderId ?? null;
   localStorage.setItem('inknotes.current', id);
   document.body.classList.add('has-note');
   $('#title').value = note.title;
-  editor.setNote(unpackStrokes(await store.loadDrawing(id)), note.paper || 'lined', sync.textsFor(id));
+  editor.setNote(strokes, note.paper || 'lined', sync.textsFor(id));
   updateUndo();
   renderTree();
 }
 
 function closeNote() {
   currentId = null;
+  unsaved = false;
   localStorage.removeItem('inknotes.current');
   document.body.classList.remove('has-note');
 }
@@ -489,7 +517,7 @@ $('#paperBtn').addEventListener('click', e => showMenu(e.currentTarget, PAPERS.m
   action: () => {
     editor.setPaper(value);
     localStorage.setItem('inknotes.paper', value);
-    if (currentId) store.updateNote(currentId, { paper: value });
+    if (currentId) { store.updateNote(currentId, { paper: value }); sync.noteChanged(currentId); }
   },
 }))));
 
@@ -501,9 +529,9 @@ $('#exportBtn').addEventListener('click', e => showMenu(e.currentTarget, [
 const safeName = s => s.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'Note';
 
 async function exportPdf() {
-  const pages = [];
-  for (let i = 0; i < editor.inkPages(); i++) pages.push(editor.renderPage(i, 2));
-  shareFile(await canvasesToPdf(pages), `${safeName($('#title').value)}.pdf`);
+  const { strokes, texts, paper } = editor;   // as they are now, whatever is opened meanwhile
+  const name = `${safeName($('#title').value)}.pdf`;
+  shareFile(await pagesToPdf(editor.inkPages(), i => renderPageImage(strokes, texts, paper, i, 2)), name);
 }
 
 async function exportPng() {
@@ -536,7 +564,13 @@ $('#restoreInput').addEventListener('change', async e => {
   e.target.value = '';
   if (!file) return;
   try {
-    await store.importBackup(JSON.parse(await file.text()));
+    const data = JSON.parse(await file.text());
+    await saveNow();
+    await store.importBackup(data);
+    for (const id of Object.keys(data.drawings ?? {})) sync.noteChanged(id);
+    sync.libraryChanged();
+    // The open note was replaced too: show that, or the next save would put the old ink back.
+    if (data.notes?.some(n => n.id === currentId)) await openNote(currentId, true);
     renderTree();
     alert('Backup restored.');
   } catch (err) {

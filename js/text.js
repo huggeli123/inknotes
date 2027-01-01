@@ -84,7 +84,7 @@ function makeMath(tex, display, color) {
 export async function ensureMath(texts) {
   const jobs = [];
   for (const t of texts) {
-    for (const seg of segments(t.text)) {
+    for (const seg of segments(joinMath(t.text))) {
       if (seg.math) jobs.push(makeMath(seg.math, seg.display, t.color || DEFAULT_COLOR));
     }
   }
@@ -92,6 +92,9 @@ export async function ensureMath(texts) {
 }
 
 // ----- layout -----
+
+/** A formula written over several lines, put on one (to TeX it's the same), since text is laid out line by line. */
+const joinMath = src => String(src).replace(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)/g, m => m.replace(/\s*\n\s*/g, ' '));
 
 /** Splits text into plain runs ({text, bold, italic}) and formulas ({math, display}). */
 function segments(src) {
@@ -130,12 +133,16 @@ function runs(s) {
 
 /**
  * Lays a text out in lines: [{items: [{x, w, kind, ...}], width, ascent, descent}].
- * Kept on the text until it, or a formula in it, changes.
+ * Kept until the text, or a formula in it, changes: beside the texts rather
+ * than on them, because sync.js stores them and compares them with the server's.
  */
+const layouts = new WeakMap();
+
 export function layoutText(t) {
   const color = t.color || DEFAULT_COLOR;
   const sig = `${t.text}|${t.w}|${t.size}|${t.font}|${t.bold}|${t.italic}|${color}|${mathVersion}`;
-  if (t._layout?.sig === sig) return t._layout;
+  const kept = layouts.get(t);
+  if (kept?.sig === sig) return kept;
 
   const size = t.size, exPx = size * 0.45;
   const lines = [];
@@ -151,7 +158,7 @@ export function layoutText(t) {
     line.descent = Math.max(line.descent, item.descent ?? 0);
   };
 
-  for (const para of String(t.text).split('\n')) {
+  for (const para of joinMath(t.text).split('\n')) {
     newLine();
     for (const seg of segments(para)) {
       if (seg.math) {
@@ -200,15 +207,18 @@ export function layoutText(t) {
     }
   }
   // Drop empty lines left after display maths, and trailing spaces from widths.
-  const kept = lines.filter((l, i) => l.items.length || !(lines[i - 1]?.center));
-  for (const l of kept) {
+  const shown = lines.filter((l, i) => l.items.length || !(lines[i - 1]?.center));
+  for (const l of shown) {
     const lastItem = l.items[l.items.length - 1];
     if (lastItem?.trail) l.width -= lastItem.trail;
   }
   const lineGap = size * 0.25;
   let y = 0;
-  for (const l of kept) { l.y = y; y += l.ascent + l.descent + lineGap; }
-  return t._layout = { sig, lines: kept, h: Math.max(size, y - lineGap) };
+  for (const l of shown) { l.y = y; y += l.ascent + l.descent + lineGap; }
+  const over = Math.max(0, ...shown.map(l => l.width - t.w));   // how far a wide formula sticks out
+  const layout = { sig, lines: shown, h: Math.max(size, y - lineGap), over };
+  layouts.set(t, layout);
+  return layout;
 }
 
 /** The text's height, in page units. */
@@ -221,7 +231,8 @@ export function drawText(ctx, t, left, top) {
   if (t.bg) {
     ctx.fillStyle = t.bg;
     ctx.beginPath();
-    ctx.roundRect?.(left - PAD, top, t.w + 2 * PAD, h + 2 * PAD, 8) ?? ctx.rect(left - PAD, top, t.w + 2 * PAD, h + 2 * PAD);
+    const box = [left - PAD, top, t.w + 2 * PAD, h + 2 * PAD];
+    if (ctx.roundRect) ctx.roundRect(...box, 8); else ctx.rect(...box);
     ctx.fill();
     top += PAD;
   }

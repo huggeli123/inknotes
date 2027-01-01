@@ -5,7 +5,7 @@
 // On screen, a page point (x, y) is at ((x - ox) * zoom, (y - oy) * zoom).
 
 import { predictAhead } from './predict.js';
-import { drawText, textHeight, onMathReady } from './text.js';
+import { drawText, textHeight, layoutText, onMathReady } from './text.js';
 
 export const PAGE_W = 820, PAGE_H = 1160, GAP = 28, SPACING = 32;
 const DESK = '#dbdbdb';
@@ -53,7 +53,17 @@ function bounds(p, w) {
   return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
 }
 
-export function makeStroke(t, c, w, p) { return { t, c, w, p, b: bounds(p, w) }; }
+/**
+ * A finished stroke. Its numbers are rounded here, once, to what storage keeps:
+ * saving then needs no work per point, and a page looks the same to sync.js
+ * before and after it's loaded again (or it would be uploaded a second time).
+ * The copy matters for loaded strokes too: arrays straight from storage are
+ * three times slower to save again than ones made here.
+ */
+export function makeStroke(t, c, w, points) {
+  const p = points.map(v => Math.round(v * 100) / 100);
+  return { t, c, w, p, b: bounds(p, w) };
+}
 
 /**
  * Points on the smooth curve (Catmull-Rom) through the samples, between the
@@ -196,7 +206,10 @@ export function drawPage(ctx, style) {
 // ---------- typed text (see text.js) ----------
 
 /** Where a text sits, in page units from the top of the first page. */
-const textBox = t => ({ x: t.x - 8, y: pageTop(t.page) + t.y, w: t.w + 16, h: textHeight(t) });
+const textBox = t => {
+  const side = 8 + layoutText(t).over;
+  return { x: t.x - side, y: pageTop(t.page) + t.y, w: t.w + 2 * side, h: textHeight(t) };
+};
 const placeText = (ctx, t) => drawText(ctx, t, t.x, pageTop(t.page) + t.y);
 
 /** The number of pages holding ink or text. */
@@ -275,6 +288,7 @@ export class Editor {
     this.tiles = new Map();     // "i,j" → {c: canvas, i, j, ok: drawn and current}
     this.spare = [];            // tile canvases not in use
     this.tz = 0;                // the zoom the tiles are drawn at
+    this.ghosts = [];           // older sets of tiles, shown until the new ones are drawn (see #rebase)
     const canvas = () => root.appendChild(document.createElement('canvas'));
     this.live = canvas();   // the stroke being drawn, eraser circle, lasso, selection
     this.pred = canvas();   // the predicted bit ahead of the Pencil, redrawn every move
@@ -299,6 +313,12 @@ export class Editor {
   // ----- note & view -----
 
   setNote(strokes, paper, texts = []) {
+    // A stroke or scroll still going belongs to the note before: it must not land in this one.
+    clearTimeout(this.holdTimer); this.holdTimer = 0;
+    this.pen = null; this.cur = null; this.penTap = null; this.moving = false;
+    for (const id of this.touches.keys()) this.palms.add(id);
+    this.touches.clear(); this.gesture = null; this.tap = null; this.seq = null;
+    this.#stopMomentum();
     this.strokes = strokes;
     this.texts = texts;
     this.paper = paper;
@@ -346,19 +366,25 @@ export class Editor {
   }
 
   resize() {
-    const r = this.root.getBoundingClientRect();
+    const r = this.root.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
     if (!r.width || !r.height) return;
+    this.rect = r;
+    if (r.width === this.viewW && r.height === this.viewH && dpr === this.dpr) return;
+    const redraw = !this.viewW || dpr !== this.dpr;   // the first time, or a new pixel density
     const ratio = this.viewW ? this.zoom / this.#fit() : 1;
     this.viewW = r.width; this.viewH = r.height;
-    this.dpr = window.devicePixelRatio || 1;
+    this.dpr = dpr;
     for (const c of [this.live, this.pred]) {
       c.width = Math.round(r.width * this.dpr);
       c.height = Math.round(r.height * this.dpr);
     }
-    this.tz = 0; // redraw the tiles (the pixel density may have changed)
     this.zoom = ratio * this.#fit();
     this.#clamp();
-    this.render();
+    if (redraw) return this.render();
+    // The sidebar sliding changes the size on every frame: stretch the tiles
+    // along with it, as a pinch does, and redraw them sharp once it stops.
+    this.#scrollRender();
+    this.#sharpenSoon();
   }
 
   #fit() { return (this.viewW || 1) / PAGE_W; }
@@ -400,10 +426,10 @@ export class Editor {
   requestRender(scrolled = false) {
     this.rafFull ||= !scrolled;
     if (this.raf) return;
-    this.raf = requestAnimationFrame(() => {
+    this.raf = requestAnimationFrame(now => {
       this.raf = 0;
       const full = this.rafFull; this.rafFull = false;
-      full ? this.render() : this.#scrollRender();
+      full ? this.render() : this.#scrollRender(now);
     });
   }
 
@@ -415,7 +441,7 @@ export class Editor {
   /** Everything redrawn now: after the content changed, or a zoom settled. */
   render() {
     if (!this.viewW) return;
-    this.#dropGhost();
+    this.#dropGhosts();
     if (this.tz !== this.zoom) this.tz = this.zoom;
     for (const t of this.tiles.values()) t.ok = false;
     this.#placeLayer();
@@ -423,41 +449,53 @@ export class Editor {
     if (!this.pen) this.#drawSelection();
   }
 
-  /** The view moved or zoomed: slide the tiles, draw the ones coming into view. */
-  #scrollRender() {
+  /**
+   * The view moved or zoomed: slide the tiles, draw the ones coming into view.
+   * frame: the animation frame's time. Scrolling and finishing tiles can both
+   * ask in one frame; they share its time for drawing ahead.
+   */
+  #scrollRender(frame) {
     if (!this.viewW) return;
     const k = this.zoom / this.tz;
     if (!this.tz) return this.render();
     // Mid-pinch the tiles are stretched; far enough out it's time to redraw them.
     if (k < 0.5 || k > 3) this.#rebase();
     this.#placeLayer();
-    this.#fillTiles(6);
+    this.#fillTiles(frame !== undefined && frame === this.filledFrame ? -1 : 6);
+    this.filledFrame = frame;
     if (this.sel && !this.pen) this.#drawSelection();
   }
 
-  /** Redraws the tiles at the current zoom (after a pinch). */
   /** After a zoom: redraw the tiles sharp, a few per frame, over the stretched old ones. */
   #sharpen() { if (this.tz !== this.zoom) { this.#rebase(); this.requestRender(true); } }
+
+  /** The same, once the zoom has stopped changing. */
+  #sharpenSoon() {
+    clearTimeout(this.sharpenTimer);
+    this.sharpenTimer = setTimeout(() => this.#sharpen(), 150);
+  }
 
   /**
    * Starts drawing tiles at the current zoom. The old tiles stay behind them,
    * stretched, until the new ones are all drawn, so nothing has to be drawn all
-   * at once (which held up the pinch) and nothing goes blank meanwhile.
+   * at once (which held up the pinch) and nothing goes blank meanwhile. A fast
+   * pinch can get here again before they are: then both older sets stay.
    */
   #rebase() {
-    this.#dropGhost();
-    this.ghost = { el: this.layer, tz: this.tz, tiles: this.tiles };
-    this.layer = this.ghost.el.parentNode.insertBefore(document.createElement('div'), this.ghost.el.nextSibling);
+    if (this.ghosts.length > 1) this.#dropGhost(this.ghosts.shift());
+    this.ghosts.push({ el: this.layer, tz: this.tz, tiles: this.tiles });
+    const layer = document.createElement('div');
+    this.layer.after(layer);
+    this.layer = layer;
     this.layer.className = 'tiles';
     this.tiles = new Map();
     this.tz = this.zoom;
     this.tilesPages = this.pageCount;
   }
 
-  #dropGhost() {
-    const g = this.ghost;
-    if (!g) return;
-    this.ghost = null;
+  #dropGhosts() { while (this.ghosts.length) this.#dropGhost(this.ghosts.pop()); }
+
+  #dropGhost(g) {
     for (const t of g.tiles.values()) {
       t.c.remove();
       if (this.spare.length < 12) this.spare.push(t.c); else t.c.width = t.c.height = 0;
@@ -476,10 +514,10 @@ export class Editor {
     }
     const tx = -this.ox * this.zoom, ty = -this.oy * this.zoom;
     this.layer.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${k})`;
-    if (this.ghost) this.ghost.el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${this.zoom / this.ghost.tz})`;
+    for (const g of this.ghosts) g.el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${this.zoom / g.tz})`;
     if (this.tilesPages !== this.pageCount) {
       // New pages appeared: tiles drawn as blank desk there need redrawing.
-      const from = contentHeight(Math.min(this.tilesPages ?? 0, this.pageCount)) - PAGE_H - GAP;
+      const from = pageTop(Math.min(this.tilesPages ?? 0, this.pageCount));
       const s = this.tz * d;
       for (const t of this.tiles.values()) if ((t.j + 1) * TILE / s > from) t.ok = false;
       this.tilesPages = this.pageCount;
@@ -489,7 +527,7 @@ export class Editor {
   /** Draws missing tiles on screen (and one ring around it), for up to `budget` ms. */
   #fillTiles(budget) {
     const s = this.tz * this.dpr, v = this.#visible();
-    const i0 = Math.max(0, Math.floor(v.x * s / TILE) - 1), i1 = Math.floor(Math.min(PAGE_W, v.x + v.w) * s / TILE) + 1;
+    const i0 = Math.max(0, Math.floor(v.x * s / TILE) - 1), i1 = Math.min(Math.floor((v.x + v.w) * s / TILE) + 1, Math.ceil(PAGE_W * s / TILE) - 1);
     const j0 = Math.max(0, Math.floor(v.y * s / TILE) - 1), j1 = Math.floor((v.y + v.h) * s / TILE) + 1;
     // Tiles away from the view go back to the spare pile (a few kept; each holds 1 MB).
     for (const [key, t] of this.tiles) {
@@ -506,7 +544,7 @@ export class Editor {
         const t = this.tiles.get(`${i},${j}`);
         // Tiles on screen are always drawn (unless old ones stand in for them);
         // the ring around them as time allows.
-        if (!t || !t.ok) todo.push({ i, j, first: !this.ghost && i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1, on: i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1 });
+        if (!t || !t.ok) todo.push({ i, j, first: !this.ghosts.length && i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1, on: i >= vi0 && i <= vi1 && j >= vj0 && j <= vj1 });
       }
     }
     todo.sort((a, b) => b.on - a.on);
@@ -517,7 +555,7 @@ export class Editor {
       done++;
     }
     if (done < todo.length) this.requestRender(true); // finish next frame
-    else if (this.ghost && !todo.some(t => t.on && !this.tiles.get(`${t.i},${t.j}`)?.ok)) this.#dropGhost();
+    else this.#dropGhosts();
   }
 
   #drawTile(i, j) {
@@ -652,10 +690,11 @@ export class Editor {
     for (const id of this.touches.keys()) this.palms.add(id);
     this.touches.clear(); this.gesture = null; this.tap = null; this.seq = null;
     this.#stopMomentum();
+    this.#sharpen();   // it may have cut a pinch short
     this.root.setPointerCapture(e.pointerId);
     const pt = this.#point(e);
     this.pen = { id: e.pointerId, sx: e.clientX, sy: e.clientY, t0: performance.now(), undoLen: this.undoStack.length,
-      before: this.strokes, last: pt, cancelled: false, queue: [],
+      redo: this.redoStack, before: this.strokes, last: pt, cancelled: false, queue: [],
       hist: [{ pt, t: e.timeStamp, cx: e.clientX, cy: e.clientY }] };
     clearTimeout(this.holdTimer);
     this.holdTimer = setTimeout(() => this.#hold(), HOLD_MS);
@@ -833,10 +872,8 @@ export class Editor {
     this.penUpAt = performance.now();
     if (!pen.cancelled && !cancelled && this.#penDoubleTap(pen)) return;
     if (pen.cancelled || cancelled) {
-      this.moving = false;
-      if (this.strokes !== pen.before) { this.strokes = pen.before; }
-      this.#clearLive();
-      this.render();
+      // After #hold there's nothing left to take back: only the selection's box to show again.
+      if (this.#takeBack(pen)) this.render(); else this.#drawSelection();
       return;
     }
     if (pen.mode === 'ink') {
@@ -882,13 +919,14 @@ export class Editor {
     if (!still || now - pen.t0 > PEN_TAP_MS || pen.mode === 'move') { this.penTap = null; return false; }
     const first = this.penTap;
     if (!first || now - first.t > DOUBLE_TAP_MS || Math.hypot(pen.sx - first.x, pen.sy - first.y) > PEN_DOUBLE_DIST) {
-      this.penTap = { t: now, x: pen.sx, y: pen.sy, before: pen.before, undoLen: pen.undoLen };
+      this.penTap = { t: now, x: pen.sx, y: pen.sy, before: pen.before, undoLen: pen.undoLen, redo: pen.redo };
       return false;
     }
     this.penTap = null;
     const changed = this.strokes !== first.before;
     this.strokes = first.before;
     this.undoStack.length = Math.min(this.undoStack.length, first.undoLen);
+    this.redoStack = first.redo;
     this.cur = null;
     this.#clearLive();
     if (pen.mode === 'lasso') this.clearSelection();
@@ -904,12 +942,18 @@ export class Editor {
     const pen = this.pen;
     if (!pen || pen.cancelled) return;
     pen.cancelled = true;
+    if (this.#takeBack(pen)) this.render();
+    this.onRing?.(pen.sx, pen.sy);
+  }
+
+  /** Undoes what the Pencil's touch did so far. True if the page has to be redrawn (ink is only on the overlay until it lifts). */
+  #takeBack(pen) {
+    const redraw = this.moving || this.strokes !== pen.before;
     this.moving = false;
-    if (this.strokes !== pen.before) this.strokes = pen.before;
+    this.strokes = pen.before;
     this.cur = null;
     this.#clearLive();
-    this.render();
-    this.onRing?.(pen.sx, pen.sy);
+    return redraw;
   }
 
   // ----- eraser -----
@@ -954,8 +998,13 @@ export class Editor {
     const inside = (x, y) => distToSegment(x, y, a, b) < reach;
     if (p.length === 3) return inside(p[0], p[1]) ? [] : null;
     const d = [];
-    for (let i = 0; i < p.length; i += 3) d.push(distToSegment(p[i], p[i + 1], a, b));
-    if (Math.min(...d) > reach + 10) return null;
+    let near = Infinity;   // (Math.min(...d) fails on very long strokes: too many arguments)
+    for (let i = 0; i < p.length; i += 3) {
+      const q = distToSegment(p[i], p[i + 1], a, b);
+      d.push(q);
+      if (q < near) near = q;
+    }
+    if (near > reach + 10) return null;
     const at = (i, f) => [p[i] + (p[i + 3] - p[i]) * f, p[i + 1] + (p[i + 4] - p[i + 1]) * f, p[i + 2] + (p[i + 5] - p[i + 2]) * f];
     const runs = [];
     let wasIn = d[0] < reach, hit = wasIn, run = wasIn ? [] : [p[0], p[1], p[2]];
@@ -1158,7 +1207,7 @@ export class Editor {
     if (this.touches.size === 1) {
       this.#startPan();
     } else {
-      this.tap = { t: now, moved: false, mid: this.#mid() };
+      this.tap = { t: now, moved: false, mid: this.#mid(), ox: this.ox, oy: this.oy, zoom: this.zoom };
       this.#startPinch();
     }
   }
@@ -1210,7 +1259,7 @@ export class Editor {
       this.ox = g.ox0 - (x - g.x0) / this.zoom;
       this.oy = g.oy0 - (y - g.y0) / this.zoom;
       this.#clamp();
-      this.#scrollRender();
+      this.#scrollRender(now);
       this.panRaf = requestAnimationFrame(step);
     };
     this.panRaf = requestAnimationFrame(step);
@@ -1284,6 +1333,7 @@ export class Editor {
     if (cancelled) { if (seq?.most === 1) this.#restoreView(seq); return; }
     const now = performance.now();
     if (tap && !tap.moved && now - tap.t < 350) {
+      this.#restoreView(tap);   // a tap, not a tiny pinch
       this.onRing?.(tap.mid.x, tap.mid.y);
       return;
     }
@@ -1329,7 +1379,7 @@ export class Editor {
       const decay = Math.pow(0.995, dt);
       vx *= decay; vy *= decay;
       this.#clamp();
-      this.#scrollRender();
+      this.#scrollRender(now);
       if (Math.hypot(vx, vy) > 0.02) this.momentumRaf = requestAnimationFrame(step);
       else this.momentumRaf = 0;
     };
@@ -1358,10 +1408,7 @@ export class Editor {
     }
     this.#clamp();
     this.requestRender(true);
-    if (e.ctrlKey) {
-      clearTimeout(this.sharpenTimer);
-      this.sharpenTimer = setTimeout(() => this.#sharpen(), 150);
-    }
+    if (e.ctrlKey) this.#sharpenSoon();
   }
 
   // ----- export -----
@@ -1374,8 +1421,6 @@ export class Editor {
 
 // ----- saving -----
 
-/** Compact form for storage: rounded numbers, no bounds. */
-export const packStrokes = strokes => strokes.map(s => ({
-  t: s.t, c: s.c, w: s.w, p: s.p.map(v => Math.round(v * 100) / 100),
-}));
+/** Compact form for storage: no bounds or paths (makeStroke has rounded the numbers). */
+export const packStrokes = strokes => strokes.map(({ t, c, w, p }) => ({ t, c, w, p }));
 export const unpackStrokes = data => (data ?? []).map(s => makeStroke(s.t, s.c, s.w, s.p));
